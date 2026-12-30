@@ -41,7 +41,7 @@ async def run(cfg: Config, room_class: type = LiveKitRoom) -> None:
         if gateway_task.done():
             gateway_task.result()
     finally:
-        log.info("Avslutar")
+        log.info("Shutting down")
         await voice.leave()
         await sip.stop()
         await gateway.close()
@@ -53,12 +53,12 @@ def main() -> None:
     try:
         cfg = Config.from_env()
     except ConfigError as exc:
-        sys.exit(f"Fel i inställningarna: {exc}")
+        sys.exit(f"Configuration error: {exc}")
     logging.basicConfig(level=cfg.log_level, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
     try:
         asyncio.run(run(cfg))
     except (FatalGatewayError, RuntimeError) as exc:
-        sys.exit(f"Avbryter: {exc}")
+        sys.exit(f"Aborting: {exc}")
 
 
 if __name__ == "__main__":

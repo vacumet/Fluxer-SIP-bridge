@@ -1,6 +1,6 @@
-"""Kör bryggan mot en lokal Asterisk. Hoppas över om RUN_ASTERISK inte är satt.
+"""Runs the bridge against a local Asterisk. Skipped unless RUN_ASTERISK is set.
 
-Asterisk spelar uppringaren (en ton) och spelar in vad den hör.
+Asterisk plays the caller (a tone) and records what it hears.
 """
 import asyncio
 import glob
@@ -15,7 +15,7 @@ from bridge.__main__ import run
 from bridge.config import Config
 from tests.fakes import FakeGateway, FakeRoom, level
 
-pytestmark = pytest.mark.skipif("RUN_ASTERISK" not in os.environ, reason="kräver Asterisk")
+pytestmark = pytest.mark.skipif("RUN_ASTERISK" not in os.environ, reason="requires Asterisk")
 
 
 def ast(cmd):
@@ -29,7 +29,7 @@ async def until(cond, timeout=10):
 
 
 def heard(name):
-    """Vad Asterisk tog emot från bryggan, utan den första sekunden."""
+    """What Asterisk received from the bridge, without the first second."""
     with wave.open(f"/tmp/ast/{name}-rx.wav") as w:
         rate = w.getframerate()
         return w.readframes(w.getnframes())[rate * 2:], rate
@@ -51,7 +51,7 @@ def scenario(coro, **overrides):
         fake = FakeGateway()
         cfg = Config(
             fluxer_url="", gateway_url=await fake.start(), bot_token="t", guild_id="10", channel_id="20",
-            sip_server="127.0.0.1", sip_server_port=5060, sip_user="fluxer", sip_password="hemligt",
+            sip_server="127.0.0.1", sip_server_port=5060, sip_user="fluxer", sip_password="secret",
             leave_delay=1, **overrides,
         )
         task = asyncio.create_task(run(cfg, room_class=FakeRoom))
@@ -62,7 +62,7 @@ def scenario(coro, **overrides):
             ast("channel request hangup all")
             os.kill(os.getpid(), signal.SIGTERM)
             await asyncio.wait_for(task, 15)
-        assert "Contact:  fluxer/sip" not in ast("pjsip show aor fluxer")  # avregistrerad
+        assert "Contact:  fluxer/sip" not in ast("pjsip show aor fluxer")  # unregistered
     asyncio.run(main())
 
 
@@ -80,14 +80,14 @@ def test_two_way_audio_two_callers_and_leave():
         await until(lambda: fake.voice[-1]["channel_id"] is None)
         assert len(FakeRoom.instances) == 1
 
-        print("kanalen hör", {f: round(level(sent, 16000, f)) for f in (440, 1000, 1500)})
-        # Kanalen hör båda uppringarna men inte sitt eget eko.
+        print("the channel hears", {f: round(level(sent, 16000, f)) for f in (440, 1000, 1500)})
+        # The channel hears both callers but not its own echo.
         assert level(sent, 16000, 1000) > 1000 and level(sent, 16000, 1500) > 1000
         assert level(sent, 16000, 440) < 50
-        # Uppringarna hör kanalen och varandra, men inte sig själva.
+        # The callers hear the channel and each other, but not themselves.
         for own, other in ((1000, 1500), (1500, 1000)):
             pcm, rate = heard(f"talk{own}")
-            print(own, "hör", rate, {f: round(level(pcm, rate, f)) for f in (440, 1000, 1500)})
+            print(own, "hears", rate, {f: round(level(pcm, rate, f)) for f in (440, 1000, 1500)})
             assert level(pcm, rate, 440) > 3000
             assert level(pcm, rate, other) > 500
             assert level(pcm, rate, own) < 50
@@ -98,8 +98,8 @@ def test_pin():
     async def go(fake):
         call("code1234")
         await asyncio.sleep(4)
-        assert channels() == "1"  # får försöka igen
-        assert not FakeRoom.instances  # fel PIN: inte ens boten går in
+        assert channels() == "1"  # gets another try
+        assert not FakeRoom.instances  # wrong PIN: not even the bot joins
         ast("channel request hangup all")
         await asyncio.sleep(1)
         call("code4711")
@@ -125,7 +125,7 @@ def test_refused_join_and_caller_filter():
 
 
 def test_many_short_calls():
-    # Provocerar fram fel i hur PJSIP-objekten skapas och frigörs.
+    # Provokes errors in how the PJSIP objects are created and freed.
     async def go(fake):
         for i in range(25):
             call("talk1000")

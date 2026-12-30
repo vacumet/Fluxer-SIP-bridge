@@ -1,4 +1,4 @@
-"""Det som går att prova av LiveKit-delen utan en LiveKit-server."""
+"""What can be tested of the LiveKit part without a LiveKit server."""
 import asyncio
 
 import numpy as np

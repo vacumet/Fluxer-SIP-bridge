@@ -1,4 +1,4 @@
-"""Efterbildad Fluxer-gateway och efterbildat LiveKit-rum för testerna."""
+"""Fake Fluxer gateway and fake LiveKit room for the tests."""
 import asyncio
 import json
 
@@ -9,7 +9,7 @@ from bridge.audio import FRAME_SAMPLES, RATE
 
 
 class FakeGateway:
-    """Följer gateway-dokumentationen i fluxer_docs för det bryggan använder."""
+    """Follows the gateway documentation in fluxer_docs for what the bridge uses."""
 
     def __init__(self):
         self.identifies, self.resumes, self.voice = [], [], []
@@ -29,7 +29,7 @@ class FakeGateway:
     async def grant(self, connection_id, channel="20"):
         await self.dispatch("VOICE_SERVER_UPDATE", {
             "token": "tok", "endpoint": "ws://livekit", "guild_id": "10",
-            "channel_id": channel, "connection_id": connection_id, "e2ee_key": "nyckel",
+            "channel_id": channel, "connection_id": connection_id, "e2ee_key": "key",
         })
 
     async def _client(self, ws):
@@ -58,7 +58,7 @@ class FakeGateway:
 
 
 class FakeRoom:
-    """Spelar en ton in i kanalen och sparar det bryggan skickar dit."""
+    """Plays a tone into the channel and stores what the bridge sends there."""
 
     instances = []
     tone = 440
@@ -94,7 +94,7 @@ class FakeRoom:
 
 
 def level(pcm, rate, freq):
-    """Tonens amplitud, normerad så att en ren sinus ger sin egen amplitud."""
+    """The amplitude of the tone, scaled so that a pure sine gives its own amplitude."""
     x = np.frombuffer(bytes(pcm), dtype="<i2").astype(float)
     if len(x) < rate // 2:
         return 0.0

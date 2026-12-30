@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""SIP-sidan: en PJSIP-klient som registrerar sig i Asterisk och svarar på samtal.
+"""The SIP side: a PJSIP client that registers with Asterisk and answers calls.
 
-All kontroll av PJSIP sker i en egen tråd. Resten av programmet skickar kommandon dit
-och får händelser tillbaka på asyncio-loopen.
+All control of PJSIP happens in its own thread. The rest of the program sends commands
+to it and gets events back on the asyncio loop.
 """
 import asyncio
 import gc
@@ -30,7 +30,7 @@ CODECS = {"opus/48000": 250, "G722/16000": 240, "PCMA/8000": 230, "PCMU/8000": 2
 
 
 class _FluxerPort(pj.AudioMediaPort):
-    """Röstkanalen som en deltagare i PJSIP:s konferensbrygga."""
+    """The voice channel as a participant in PJSIP's conference bridge."""
 
     def __init__(self, mixer: Mixer, uplink: Uplink) -> None:
         super().__init__()
@@ -52,7 +52,7 @@ class _Call(pj.Call):
     def __init__(self, client: "SipClient", acc: pj.Account, call_id: int) -> None:
         super().__init__(acc, call_id)
         self.client = client
-        self.key = next(client.keys)  # PJSIP återanvänder sina egna nummer
+        self.key = next(client.keys)  # PJSIP reuses its own call numbers
         self.bridged = False
         self.audio: pj.AudioMedia | None = None
         self.tones: pj.ToneGenerator | None = None
@@ -64,7 +64,7 @@ class _Call(pj.Call):
 
     def onCallMediaState(self, prm: pj.OnCallMediaStateParam) -> None:
         self.audio = None
-        info = self.getInfo()  # måste leva så länge info.media används
+        info = self.getInfo()  # must stay alive while info.media is in use
         for i, media in enumerate(info.media):
             if media.type == pj.PJMEDIA_TYPE_AUDIO and media.status == pj.PJSUA_CALL_MEDIA_ACTIVE:
                 self.audio = self.getAudioMedia(i)
@@ -74,7 +74,7 @@ class _Call(pj.Call):
 
     def onDtmfEvent(self, prm: pj.OnDtmfEventParam) -> None:
         if prm.flags & DTMF_IS_UPDATE:
-            return  # samma knapptryckning, bara längre
+            return  # same key press, just longer
         self.client.emit(self.client.on_dtmf, self.key, prm.digit)
 
 
@@ -85,9 +85,9 @@ class _Account(pj.Account):
 
     def onRegState(self, prm: pj.OnRegStateParam) -> None:
         if prm.code // 100 == 2:
-            log.info("Registrerad i Asterisk" if prm.expiration else "Avregistrerad")
+            log.info("Registered with Asterisk" if prm.expiration else "Unregistered")
         else:
-            log.error("Registreringen misslyckades: %s %s", prm.code, prm.reason)
+            log.error("Registration failed: %s %s", prm.code, prm.reason)
         self.client.registered = prm.code // 100 == 2 and prm.expiration > 0
 
     def onIncomingCall(self, prm: pj.OnIncomingCallParam) -> None:
@@ -111,7 +111,7 @@ class SipClient:
         self.on_dtmf: Callable[[int, str], None] = lambda call, digit: None
         self.on_ended: Callable[[int], None] = lambda call: None
 
-    # Anropas från asyncio
+    # Called from asyncio
 
     async def start(self) -> None:
         self._thread.start()
@@ -150,7 +150,7 @@ class SipClient:
                 action(call)
         self._commands.put(run)
 
-    # Körs i SIP-tråden
+    # Runs in the SIP thread
 
     def emit(self, callback: Callable, *args: object) -> None:
         try:
@@ -159,16 +159,16 @@ class SipClient:
             pass
 
     def _run(self) -> None:
-        # PJSIP avbryter processen om ett av dess objekt frigörs i en främmande tråd.
-        # Pythons skräpsamlare kan annars köra i vilken tråd som helst, så den stängs av
-        # och körs härifrån. gc.freeze() gör varje körning kort nog att inte störa ljudet.
+        # PJSIP aborts the process if one of its objects is freed in a foreign thread.
+        # Python's garbage collector can otherwise run in any thread, so it is turned off
+        # and run from here. gc.freeze() keeps each run short enough not to disturb the audio.
         gc.disable()
         ep = pj.Endpoint()
         try:
             self._setup(ep)
         except Exception as exc:
             text = exc.info() if isinstance(exc, pj.Error) else str(exc)
-            self.emit(self._started.set_exception, RuntimeError(f"SIP startade inte: {text}"))
+            self.emit(self._started.set_exception, RuntimeError(f"SIP did not start: {text}"))
             return
         self.emit(self._started.set_result, None)
 
@@ -194,7 +194,7 @@ class SipClient:
         self._calls.clear()
         self._account.shutdown()
         del self._port, self._account
-        self._run_commands()  # släpper de sista samtalsobjekten
+        self._run_commands()  # releases the last call objects
         gc.collect()
         ep.libDestroy()
 
@@ -207,7 +207,7 @@ class SipClient:
             try:
                 command()
             except pj.Error as exc:
-                log.warning("SIP-kommando misslyckades: %s", exc.reason)
+                log.warning("SIP command failed: %s", exc.reason)
 
     def _setup(self, ep: pj.Endpoint) -> None:
         cfg = self._cfg
@@ -270,16 +270,16 @@ class SipClient:
         self._calls[call.key] = call
         source = prm.rdata.srcAddress.rsplit(":", 1)[0].strip("[]")
         if source not in self._peers:
-            log.warning("Nekar samtal från okänd adress %s", source)
+            log.warning("Rejecting call from unknown address %s", source)
             self.hangup(call.key, 403)
             return
         match = re.search(r"sips?:([^@>;]+)@", call.getInfo().remoteUri)
-        self.emit(self.on_call, call.key, match.group(1) if match else "okänd")
+        self.emit(self.on_call, call.key, match.group(1) if match else "unknown")
 
     def call_ended(self, call: _Call, code: int, reason: str) -> None:
-        log.info("Samtal %s avslutat (%s %s)", call.key, code, reason)
+        log.info("Call %s ended (%s %s)", call.key, code, reason)
 
-        # Objektet får inte frigöras inne i sin egen callback.
+        # The object must not be freed inside its own callback.
         self._commands.put(lambda: self._calls.pop(call.key, None))
         self.emit(self.on_ended, call.key)
 
@@ -295,9 +295,9 @@ class SipClient:
         call.answer(prm)
 
     def _wire(self, call: _Call) -> None:
-        """Kopplar ihop samtalet med röstkanalen och med övriga uppringare."""
+        """Connects the call to the voice channel and to the other callers."""
         if not call.audio:
-            return  # görs när ljudet är igång
+            return  # done once the audio is running
         self._port.startTransmit(call.audio)
         call.audio.startTransmit(self._port)
         for other in self._calls.values():

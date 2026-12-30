@@ -18,7 +18,7 @@ def scenario(coro):
     async def wrapped():
         FakeRoom.instances.clear()
         fake = FakeGateway()
-        gw = Gateway("hemlig", gateway_url=await fake.start())
+        gw = Gateway("secret", gateway_url=await fake.start())
         lost = []
         from bridge.audio import Mixer, Uplink
         m, u = Mixer(), Uplink(asyncio.get_running_loop())
@@ -35,9 +35,9 @@ def scenario(coro):
 def test_join_and_leave():
     async def go(fake, gw, v, lost):
         await v.join()
-        await v.join()  # ska inte ge en andra anslutning
+        await v.join()  # must not open a second connection
         assert fake.identifies[0]["properties"]["e2ee_capable"] is True
-        assert FakeRoom.instances[0].args == ("ws://livekit", "tok", "nyckel")
+        assert FakeRoom.instances[0].args == ("ws://livekit", "tok", "key")
         assert len(fake.voice) == 1 and "connection_id" not in fake.voice[0]
         await v.leave()
         await until(lambda: len(fake.voice) == 2)
@@ -51,7 +51,7 @@ def test_refused_join():
         with pytest.raises(VoiceError, match="VOICE_PERMISSION_DENIED"):
             await v.join()
         fake.error = {"code": "VOICE_E2EE_REQUIRED", "fluxer_voice": True}
-        with pytest.raises(VoiceError, match="nya röstserver"):
+        with pytest.raises(VoiceError, match="new Fluxer voice server"):
             await v.join()
         fake.error = None
         await v.join()
@@ -63,7 +63,7 @@ def test_kicked_hangs_up():
     async def go(fake, gw, v, lost):
         await v.join()
         await fake.dispatch("VOICE_STATE_UPDATE", {"user_id": "99", "connection_id": "c1", "channel_id": None})
-        FakeRoom.instances[0].on_lost(FakeRoom.instances[0])  # rummet stängs samtidigt
+        FakeRoom.instances[0].on_lost(FakeRoom.instances[0])  # the room closes at the same time
         await until(lambda: lost)
         await asyncio.sleep(1)
         assert not v.connected and len(fake.voice) == 1

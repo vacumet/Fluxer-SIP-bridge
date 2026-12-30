@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Anslutningen till LiveKit-rummet som Fluxer pekar ut."""
+"""The connection to the LiveKit room that Fluxer assigns."""
 import asyncio
 import logging
 from typing import Callable
@@ -28,12 +28,12 @@ class LiveKitRoom:
         room.on("track_subscribed", self._on_track)
         room.on("track_unsubscribed", lambda track, _pub, _p: self._stop_reader(track.sid))
         room.on("disconnected", self._on_disconnected)
-        room.on("e2ee_state_changed", lambda p, state: log.debug("Kryptering %s: %s", p.identity, state))
+        room.on("e2ee_state_changed", lambda p, state: log.debug("Encryption %s: %s", p.identity, state))
 
         encryption = None
         if e2ee_key:
-            # Fluxers klient skickar nyckeln som text till LiveKit, alltså PBKDF2 över
-            # strängens byte. Den ska därför inte base64-avkodas.
+            # The Fluxer client passes the key to LiveKit as text, meaning PBKDF2 over the
+            # bytes of the string. It must therefore not be base64 decoded.
             encryption = rtc.E2EEOptions(
                 key_provider_options=rtc.KeyProviderOptions(shared_key=e2ee_key.encode())
             )
@@ -50,7 +50,7 @@ class LiveKitRoom:
         self._pump = asyncio.create_task(self._send_audio())
         options = rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE)
         await room.local_participant.publish_track(track, options)
-        log.info("I röstkanalen (%s)", "krypterat ljud" if e2ee_key else "okrypterat ljud")
+        log.info("In the voice channel (%s)", "encrypted audio" if e2ee_key else "unencrypted audio")
 
     def _subscribe(self, pub: rtc.RemoteTrackPublication) -> None:
         if pub.kind == rtc.TrackKind.KIND_AUDIO:
@@ -59,7 +59,7 @@ class LiveKitRoom:
     def _on_track(self, track: rtc.Track, _pub, participant: rtc.RemoteParticipant) -> None:
         if track.kind != rtc.TrackKind.KIND_AUDIO:
             return
-        log.debug("Tar emot ljud från %s", participant.identity)
+        log.debug("Receiving audio from %s", participant.identity)
         self._stop_reader(track.sid)
         self._readers[track.sid] = asyncio.create_task(self._read_audio(track, track.sid))
 
@@ -87,7 +87,7 @@ class LiveKitRoom:
 
     def _on_disconnected(self, reason: object = None) -> None:
         if not self._closing:
-            log.warning("Tappade LiveKit-rummet (%s)", reason)
+            log.warning("Lost the LiveKit room (%s)", reason)
             self._on_lost(self)
 
     async def close(self) -> None:
@@ -100,6 +100,6 @@ class LiveKitRoom:
         try:
             await asyncio.wait_for(self._room.disconnect(), 5)
         except Exception as exc:
-            log.debug("Fel när rummet stängdes: %r", exc)
+            log.debug("Error while closing the room: %r", exc)
         if self._source:
             await self._source.aclose()

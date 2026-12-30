@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Ljudet mellan SIP-sidans mediatråd och asyncio-sidan. Allt är mono, 16 bitar, 16 kHz."""
+"""Audio between the SIP media thread and asyncio. Everything is mono, 16 bit, 16 kHz."""
 import asyncio
 import threading
 
@@ -11,12 +11,12 @@ FRAME_SAMPLES = RATE * FRAME_MS // 1000
 FRAME_BYTES = FRAME_SAMPLES * 2
 SILENCE = bytes(FRAME_BYTES)
 
-PREBUFFER = 3 * FRAME_BYTES   # 60 ms innan en källa börjar spelas
-MAX_BUFFER = 12 * FRAME_BYTES  # 240 ms, sedan kastas det äldsta
+PREBUFFER = 3 * FRAME_BYTES   # 60 ms before a source starts playing
+MAX_BUFFER = 12 * FRAME_BYTES  # 240 ms, then the oldest audio is dropped
 
 
 class Mixer:
-    """Fluxer -> SIP. Blandar deltagarna i röstkanalen till en ström."""
+    """Fluxer -> SIP. Mixes the voice channel participants into one stream."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -28,7 +28,7 @@ class Mixer:
             buf = self._buffers.setdefault(source, bytearray())
             buf += pcm
             if len(buf) > MAX_BUFFER:
-                # Klockorna driver isär: gå tillbaka till normal fördröjning.
+                # The clocks are drifting apart: go back to the normal delay.
                 del buf[: len(buf) - PREBUFFER]
 
     def remove(self, source: str) -> None:
@@ -42,7 +42,7 @@ class Mixer:
             self._playing.clear()
 
     def pull(self) -> bytes:
-        """Hämtar nästa 20 ms. Anropas från SIP-sidans mediatråd."""
+        """Returns the next 20 ms. Called from the SIP media thread."""
         chunks = []
         with self._lock:
             for source, buf in self._buffers.items():
@@ -64,18 +64,18 @@ class Mixer:
 
 
 class Uplink:
-    """SIP -> Fluxer. Bufferten är kort, och fylls den kastas det äldsta."""
+    """SIP -> Fluxer. The buffer is short, and the oldest audio is dropped when it is full."""
 
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
         self._queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=8)
 
     def push(self, pcm: bytes) -> None:
-        """Anropas från SIP-sidans mediatråd."""
+        """Called from the SIP media thread."""
         try:
             self._loop.call_soon_threadsafe(self._put, pcm)
         except RuntimeError:
-            pass  # loopen är stängd
+            pass  # the loop is closed
 
     def _put(self, pcm: bytes) -> None:
         if self._queue.full():

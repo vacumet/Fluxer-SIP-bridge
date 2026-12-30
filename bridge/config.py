@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Inställningar från miljövariabler."""
+"""Settings from environment variables."""
 import os
 from dataclasses import dataclass, field
 
@@ -11,7 +11,7 @@ class ConfigError(Exception):
 def _req(name: str) -> str:
     value = os.environ.get(name, "").strip()
     if not value:
-        raise ConfigError(f"{name} saknas")
+        raise ConfigError(f"{name} is missing")
     return value
 
 
@@ -24,7 +24,7 @@ def _int(name: str, default: int) -> int:
     try:
         return int(raw)
     except ValueError:
-        raise ConfigError(f"{name} måste vara ett heltal, inte {raw!r}") from None
+        raise ConfigError(f"{name} must be an integer, not {raw!r}") from None
 
 
 def _list(name: str) -> list[str]:
@@ -57,16 +57,16 @@ class Config:
     def from_env(cls) -> "Config":
         transport = _opt("SIP_TRANSPORT", "udp").lower()
         if transport not in ("udp", "tcp", "tls"):
-            raise ConfigError("SIP_TRANSPORT måste vara udp, tcp eller tls")
+            raise ConfigError("SIP_TRANSPORT must be udp, tcp or tls")
         url, gateway = _opt("FLUXER_URL").rstrip("/"), _opt("FLUXER_GATEWAY_URL")
         if not url and not gateway:
-            raise ConfigError("FLUXER_URL saknas")
+            raise ConfigError("FLUXER_URL is missing")
         pin = _opt("PIN")
         if pin and (not pin.isascii() or not pin.isdigit() or len(pin) < 4):
-            raise ConfigError("PIN måste bestå av minst fyra siffror")
+            raise ConfigError("PIN must be at least four digits")
         max_calls = _int("MAX_CALLS", 10)
         if not 1 <= max_calls <= 30:
-            raise ConfigError("MAX_CALLS måste vara 1-30")
+            raise ConfigError("MAX_CALLS must be 1-30")
         return cls(
             fluxer_url=url,
             gateway_url=gateway,

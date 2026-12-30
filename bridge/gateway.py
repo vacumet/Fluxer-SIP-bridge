@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Klient för Fluxers gateway: identify, heartbeat, resume och röstkommandon."""
+"""Client for the Fluxer gateway: identify, heartbeat, resume and voice commands."""
 import asyncio
 import json
 import logging
@@ -14,10 +14,10 @@ from websockets.exceptions import ConnectionClosed
 log = logging.getLogger("gateway")
 
 FATAL_CLOSE = {
-    4004: "Fluxer godkänner inte bottens token",
-    4010: "ogiltig shard",
-    4011: "boten är med i för många communities",
-    4012: "instansen stöder inte gateway-version 1",
+    4004: "Fluxer does not accept the bot token",
+    4010: "invalid shard",
+    4011: "the bot is in too many communities",
+    4012: "the instance does not support gateway version 1",
 }
 IGNORED_EVENTS = [
     "TYPING_START", "PRESENCE_UPDATE", "MESSAGE_CREATE", "MESSAGE_UPDATE", "MESSAGE_DELETE",
@@ -38,7 +38,7 @@ async def discover_gateway(instance_url: str) -> str:
     try:
         return doc["endpoints"]["gateway"]
     except (KeyError, TypeError):
-        raise FatalGatewayError(f"{url} saknar endpoints.gateway") from None
+        raise FatalGatewayError(f"{url} has no endpoints.gateway") from None
 
 
 def _with_params(url: str) -> str:
@@ -74,13 +74,13 @@ class Gateway:
                 code = exc.rcvd.code if exc.rcvd else None
                 if code in FATAL_CLOSE:
                     raise FatalGatewayError(FATAL_CLOSE[code]) from exc
-                log.warning("Gatewayen stängde anslutningen (%s)", exc)
+                log.warning("The gateway closed the connection (%s)", exc)
             except (OSError, asyncio.TimeoutError, aiohttp.ClientError, ValueError) as exc:
-                log.warning("Ingen kontakt med gatewayen: %s", exc or type(exc).__name__)
-            except Exception as exc:  # t.ex. misslyckad handskakning
+                log.warning("Cannot reach the gateway: %s", exc or type(exc).__name__)
+            except Exception as exc:  # e.g. a failed handshake
                 if isinstance(exc, FatalGatewayError):
                     raise
-                log.warning("Gatewayfel: %r", exc)
+                log.warning("Gateway error: %r", exc)
             if self._ready.is_set():
                 backoff = 1.0
             self._ready.clear()
@@ -123,14 +123,14 @@ class Gateway:
                 "os": "Linux",
                 "browser": "fluxer-sip-bridge",
                 "device": "fluxer-sip-bridge",
-                # Utan den här släpps en bot in i en krypterad kanal men får ingen nyckel.
+                # Without this, a bot is let into an encrypted channel but gets no key.
                 "e2ee_capable": True,
             },
             "ignored_events": IGNORED_EVENTS,
         })
 
     async def _handle(self, msg: dict) -> bool:
-        """Returnerar True när anslutningen ska göras om."""
+        """Returns True when the connection should be made again."""
         op, data = msg.get("op"), msg.get("d")
         if op == 0:
             if isinstance(msg.get("s"), int):
@@ -140,11 +140,11 @@ class Gateway:
                 self._session_id = data["session_id"]
                 self.user_id = str(data["user"]["id"])
                 self._ready.set()
-                log.info("Inloggad i Fluxer som %s", data["user"].get("username", self.user_id))
+                log.info("Logged in to Fluxer as %s", data["user"].get("username", self.user_id))
                 self.on_new_session()
             elif name == "RESUMED":
                 self._ready.set()
-                log.info("Gatewaysessionen återupptagen")
+                log.info("Gateway session resumed")
             elif isinstance(data, dict):
                 self.on_event(name, data)
         elif op == 1:
@@ -165,7 +165,7 @@ class Gateway:
         await asyncio.sleep(interval * random.random())
         while True:
             if not self._acked:
-                log.warning("Gatewayen svarar inte på heartbeat, ansluter igen")
+                log.warning("The gateway does not answer heartbeats, reconnecting")
                 await ws.close(4000)
                 return
             self._acked = False
@@ -181,7 +181,7 @@ class Gateway:
 
     async def _send(self, op: int, data: Any) -> None:
         if self._ws is None:
-            raise ConnectionError("ingen gatewayanslutning")
+            raise ConnectionError("no gateway connection")
         await self._ws.send(json.dumps({"op": op, "d": data}))
 
     async def voice_state(

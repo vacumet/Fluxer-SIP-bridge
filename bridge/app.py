@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Knyter ihop SIP-samtalen med röstkanalen."""
+"""Ties the SIP calls to the voice channel."""
 import asyncio
 import hmac
 import logging
@@ -34,21 +34,21 @@ class Bridge:
         sip.on_ended = self._on_ended
 
     def voice_lost(self, reason: str) -> None:
-        log.warning("Lägger på alla samtal: %s", reason)
+        log.warning("Hanging up all calls: %s", reason)
         for key in self._calls:
             self._sip.hangup(key)
 
     def _on_call(self, key: int, caller: str) -> None:
         allowed = self._cfg.allowed_callers
         if allowed and caller not in allowed:
-            log.warning("Nekar samtal från %s, som inte finns i ALLOWED_CALLERS", caller)
+            log.warning("Rejecting call from %s, which is not in ALLOWED_CALLERS", caller)
             self._sip.hangup(key, 403)
             return
         if len(self._calls) >= self._cfg.max_calls:
-            log.warning("Nekar samtal från %s: MAX_CALLS är nått", caller)
+            log.warning("Rejecting call from %s: MAX_CALLS reached", caller)
             self._sip.hangup(key, 486)
             return
-        log.info("Samtal %s från %s", key, caller)
+        log.info("Call %s from %s", key, caller)
         state = CallState(caller)
         self._calls[key] = state
         state.task = asyncio.create_task(self._handle(key, state))
@@ -69,10 +69,10 @@ class Bridge:
             await asyncio.sleep(self._cfg.leave_delay)
             if not self._calls and self._voice.connected:
                 await self._voice.leave()
-                log.info("Inga samtal kvar, boten har lämnat kanalen")
+                log.info("No calls left, the bot has left the channel")
         finally:
             self._leaving = None
-        # Någon kan ha ringt in medan boten var på väg ut.
+        # Someone may have called in while the bot was leaving.
         if self._calls and not self._voice.connected:
             try:
                 await self._voice.join()
@@ -85,16 +85,16 @@ class Bridge:
             self._sip.answer(key)
             answered = True
             if not await self._check_pin(key, state):
-                log.warning("Samtal %s från %s: fel eller ingen PIN", key, state.caller)
+                log.warning("Call %s from %s: wrong or no PIN", key, state.caller)
                 await self._reject(key)
                 return
         else:
             self._sip.ringing(key)
         try:
-            # Skyddas så att en uppringare som lägger på inte avbryter för nästa.
+            # Shielded so that a caller who hangs up does not cancel the join for the next one.
             await asyncio.shield(asyncio.ensure_future(self._voice.join()))
         except VoiceError as exc:
-            log.error("Kom inte in i röstkanalen: %s", exc)
+            log.error("Could not join the voice channel: %s", exc)
             if answered:
                 await self._reject(key)
             else:
@@ -103,10 +103,10 @@ class Bridge:
         if not answered:
             self._sip.answer(key)
         self._sip.bridge(key)
-        log.info("Samtal %s är inkopplat i röstkanalen", key)
+        log.info("Call %s is connected to the voice channel", key)
 
     async def _check_pin(self, key: int, state: CallState) -> bool:
-        await asyncio.sleep(0.5)  # låt ljudet komma igång före tonen
+        await asyncio.sleep(0.5)  # let the audio start before the tone
         for _ in range(PIN_ATTEMPTS):
             self._sip.tone(key, 800, 300)
             entered = ""
@@ -123,7 +123,7 @@ class Bridge:
                 return True
             self._sip.tone(key, 400, 200, 100, 3)
             await asyncio.sleep(1.5)
-            while not state.digits.empty():  # t.ex. ett avslutande #
+            while not state.digits.empty():  # e.g. a trailing #
                 state.digits.get_nowait()
         return False
 

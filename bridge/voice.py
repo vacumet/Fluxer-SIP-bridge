@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Bottens närvaro i röstkanalen: går in, följer med vid flytt, och går ut."""
+"""The bot's presence in the voice channel: joins, follows moves, and leaves."""
 import asyncio
 import logging
 from typing import Any, Callable
@@ -64,7 +64,7 @@ class VoiceSession:
         except asyncio.TimeoutError:
             await self._leave()
             raise VoiceError(
-                "Fluxer svarade inte. Kontrollera server- och kanal-ID och att boten är med"
+                "Fluxer did not answer. Check the community and channel IDs and that the bot is a member"
             ) from None
         except Exception as exc:
             await self._leave()
@@ -76,7 +76,7 @@ class VoiceSession:
         self._connection_id = grant.get("connection_id")
         endpoint, token = grant.get("endpoint"), grant.get("token")
         if grant.get("fluxer_voice") or not endpoint or not token:
-            raise VoiceError("Fluxer gav ingen LiveKit-anslutning för kanalen")
+            raise VoiceError("Fluxer gave no LiveKit connection for the channel")
         room = self._make_room(self._room_lost)
         try:
             await room.connect(endpoint, token, grant.get("e2ee_key"))
@@ -94,9 +94,9 @@ class VoiceSession:
             try:
                 await self._gw.voice_state(self._guild, None, connection_id)
             except Exception as exc:
-                log.debug("Kunde inte meddela att boten lämnar: %r", exc)
+                log.debug("Could not announce that the bot is leaving: %r", exc)
 
-    # Händelser från gatewayen och rummet
+    # Events from the gateway and the room
 
     def _on_event(self, name: str, data: dict) -> None:
         if name == "VOICE_SERVER_UPDATE" and str(data.get("guild_id")) == self._guild:
@@ -114,18 +114,18 @@ class VoiceSession:
                 self._spawn(self._kicked())
 
     def _on_error(self, data: dict) -> None:
-        code = data.get("code", "okänt fel")
+        code = data.get("code", "unknown error")
         if code == "VOICE_E2EE_REQUIRED" and data.get("fluxer_voice"):
-            text = "kanalen använder Fluxers nya röstserver, som inte släpper in botar"
+            text = "the channel uses the new Fluxer voice server, which does not let bots in"
         else:
             text = f"{code}: {data.get('message', '')}"
         if self._grant and not self._grant.done():
             self._grant.set_exception(VoiceError(text))
         else:
-            log.warning("Fluxer nekade en röständring: %s", text)
+            log.warning("Fluxer refused a voice update: %s", text)
 
     def _on_new_session(self) -> None:
-        # Den gamla sessionen gick inte att återuppta, så dess röstanslutning är borta.
+        # The old session could not be resumed, so its voice connection is gone.
         if self._room:
             self._connection_id = None
             self._spawn(self._rejoin(self._room))
@@ -137,16 +137,16 @@ class VoiceSession:
         async with self._lock:
             if self._room is None:
                 return
-            log.info("Boten flyttas till ett nytt rum")
+            log.info("The bot is being moved to a new room")
             old, self._room = self._room, None
             await old.close()
             try:
                 await self._open(grant)
                 return
             except Exception as exc:
-                log.warning("Flytten misslyckades: %s", exc)
+                log.warning("The move failed: %s", exc)
                 await self._leave()
-        self._on_lost("flytten misslyckades")
+        self._on_lost("the move failed")
 
     async def _kicked(self) -> None:
         async with self._lock:
@@ -154,10 +154,10 @@ class VoiceSession:
                 return
             self._connection_id = None
             await self._leave()
-        self._on_lost("boten kopplades bort från röstkanalen")
+        self._on_lost("the bot was disconnected from the voice channel")
 
     async def _rejoin(self, room: Any) -> None:
-        # Vänta kort: en flytt eller bortkoppling syns ofta i rummet först.
+        # Wait briefly: a move or disconnect often shows up in the room first.
         await asyncio.sleep(RETRY_DELAYS[0])
         async with self._lock:
             if self._room is not room:
@@ -166,12 +166,12 @@ class VoiceSession:
             for delay in RETRY_DELAYS:
                 try:
                     await self._join()
-                    log.info("Tillbaka i röstkanalen")
+                    log.info("Back in the voice channel")
                     return
                 except VoiceError as exc:
-                    log.warning("Kunde inte gå in igen: %s", exc)
+                    log.warning("Could not rejoin: %s", exc)
                     await asyncio.sleep(delay)
-        self._on_lost("röstanslutningen gick inte att återställa")
+        self._on_lost("the voice connection could not be restored")
 
     def _spawn(self, coro: Any) -> None:
         task = asyncio.create_task(coro)
