@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Knyter ihop SIP-samtalen med röstkanalen."""
 import asyncio
 import hmac

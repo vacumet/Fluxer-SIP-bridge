@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Anslutningen till LiveKit-rummet som Fluxer pekar ut."""
 import asyncio
 import logging

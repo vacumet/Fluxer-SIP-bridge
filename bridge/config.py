@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Inställningar från miljövariabler."""
 import os
 from dataclasses import dataclass, field

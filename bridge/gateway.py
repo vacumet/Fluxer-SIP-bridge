@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Klient för Fluxers gateway: identify, heartbeat, resume och röstkommandon."""
 import asyncio
 import json

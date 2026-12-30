@@ -64,4 +64,7 @@ fel kod. Efter tre försök läggs samtalet på. Boten går inte in i kanalen f�
 127.0.0.1:5060 med filerna i `asterisk/` (lösenord `hemligt`) och
 `tests/asterisk_test_extensions.conf`, och startas med `RUN_ASTERISK=1`.
 
-PJSIP är licensierat under GPLv2, vilket spelar roll om du sprider bryggan vidare.
+## Licens
+
+GNU General Public License version 2 eller senare (GPL-2.0-or-later), samma som PJSIP som
+bryggan bygger på. Hela texten finns i [LICENSE](LICENSE).

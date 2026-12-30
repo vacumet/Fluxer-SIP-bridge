@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Bottens närvaro i röstkanalen: går in, följer med vid flytt, och går ut."""
 import asyncio
 import logging

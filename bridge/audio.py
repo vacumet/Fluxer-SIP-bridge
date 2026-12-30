@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Ljudet mellan SIP-sidans mediatråd och asyncio-sidan. Allt är mono, 16 bitar, 16 kHz."""
 import asyncio
 import threading

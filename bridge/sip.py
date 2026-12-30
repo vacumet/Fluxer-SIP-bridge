@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
 """SIP-sidan: en PJSIP-klient som registrerar sig i Asterisk och svarar på samtal.
 
 All kontroll av PJSIP sker i en egen tråd. Resten av programmet skickar kommandon dit
