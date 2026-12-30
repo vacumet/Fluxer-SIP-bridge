@@ -1,0 +1,102 @@
+"""Efterbildad Fluxer-gateway och efterbildat LiveKit-rum för testerna."""
+import asyncio
+import json
+
+import numpy as np
+from websockets.asyncio.server import serve
+
+from bridge.audio import FRAME_SAMPLES, RATE
+
+
+class FakeGateway:
+    """Följer gateway-dokumentationen i fluxer_docs för det bryggan använder."""
+
+    def __init__(self):
+        self.identifies, self.resumes, self.voice = [], [], []
+        self.ws = None
+        self.error = None
+        self.connections = 0
+        self.seq = 0
+
+    async def start(self):
+        self.server = await serve(self._client, "127.0.0.1", 0)
+        return f"ws://127.0.0.1:{self.server.sockets[0].getsockname()[1]}/"
+
+    async def dispatch(self, name, data):
+        self.seq += 1
+        await self.ws.send(json.dumps({"op": 0, "t": name, "s": self.seq, "d": data}))
+
+    async def grant(self, connection_id, channel="20"):
+        await self.dispatch("VOICE_SERVER_UPDATE", {
+            "token": "tok", "endpoint": "ws://livekit", "guild_id": "10",
+            "channel_id": channel, "connection_id": connection_id, "e2ee_key": "nyckel",
+        })
+
+    async def _client(self, ws):
+        assert "v=1" in ws.request.path
+        self.ws = ws
+        await ws.send(json.dumps({"op": 10, "d": {"heartbeat_interval": 500}}))
+        async for raw in ws:
+            msg = json.loads(raw)
+            op, d = msg["op"], msg["d"]
+            if op == 1:
+                await ws.send(json.dumps({"op": 11}))
+            elif op == 2:
+                self.identifies.append(d)
+                self.seq = 0
+                await self.dispatch("READY", {"session_id": "s1", "user": {"id": "99", "username": "sip"}})
+            elif op == 6:
+                self.resumes.append(d)
+                await self.dispatch("RESUMED", {})
+            elif op == 4:
+                self.voice.append(d)
+                if self.error:
+                    await ws.send(json.dumps({"op": 12, "d": self.error}))
+                elif d["channel_id"]:
+                    self.connections += 1
+                    await self.grant(f"c{self.connections}")
+
+
+class FakeRoom:
+    """Spelar en ton in i kanalen och sparar det bryggan skickar dit."""
+
+    instances = []
+    tone = 440
+
+    def __init__(self, mixer, uplink, on_lost):
+        self.mixer, self.uplink, self.on_lost = mixer, uplink, on_lost
+        self.sent, self.closed, self.args = bytearray(), False, None
+        self.tasks = []
+        FakeRoom.instances.append(self)
+
+    async def connect(self, endpoint, token, e2ee_key):
+        self.args = (endpoint, token, e2ee_key)
+        self.tasks = [asyncio.create_task(self._play()), asyncio.create_task(self._record())]
+
+    async def _play(self):
+        loop, n = asyncio.get_running_loop(), 0
+        start = loop.time()
+        while True:
+            t = np.arange(n * FRAME_SAMPLES, (n + 1) * FRAME_SAMPLES) / RATE
+            self.mixer.push("user", (8000 * np.sin(2 * np.pi * self.tone * t)).astype("<i2").tobytes())
+            n += 1
+            await asyncio.sleep(max(0, start + n * 0.02 - loop.time()))
+
+    async def _record(self):
+        while True:
+            self.sent += await self.uplink.get()
+
+    async def close(self):
+        self.closed = True
+        for t in self.tasks:
+            t.cancel()
+        self.mixer.clear()
+
+
+def level(pcm, rate, freq):
+    """Tonens amplitud, normerad så att en ren sinus ger sin egen amplitud."""
+    x = np.frombuffer(bytes(pcm), dtype="<i2").astype(float)
+    if len(x) < rate // 2:
+        return 0.0
+    t = np.arange(len(x)) / rate
+    return 2 * abs(np.mean(x * np.hanning(len(x)) * 2 * np.exp(-2j * np.pi * freq * t)))

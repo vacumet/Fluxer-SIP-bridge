@@ -1,0 +1,64 @@
+import asyncio
+import logging
+import signal
+import sys
+
+from .app import Bridge
+from .audio import Mixer, Uplink
+from .config import Config, ConfigError
+from .gateway import FatalGatewayError, Gateway
+from .room import LiveKitRoom
+from .sip import SipClient
+from .voice import VoiceSession
+
+log = logging.getLogger("bridge")
+
+
+async def run(cfg: Config, room_class: type = LiveKitRoom) -> None:
+    loop = asyncio.get_running_loop()
+    stop = asyncio.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stop.set)
+
+    mixer, uplink = Mixer(), Uplink(loop)
+    gateway = Gateway(cfg.bot_token, instance_url=cfg.fluxer_url, gateway_url=cfg.gateway_url)
+    sip = SipClient(cfg, mixer, uplink, loop)
+    bridge: Bridge
+
+    voice = VoiceSession(
+        gateway, cfg.guild_id, cfg.channel_id,
+        room_factory=lambda on_lost: room_class(mixer, uplink, on_lost),
+        on_lost=lambda reason: bridge.voice_lost(reason),
+    )
+    bridge = Bridge(cfg, sip, voice)
+
+    gateway_task = asyncio.create_task(gateway.run())
+    stop_task = asyncio.create_task(stop.wait())
+    await sip.start()
+    try:
+        await asyncio.wait({gateway_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+        if gateway_task.done():
+            gateway_task.result()
+    finally:
+        log.info("Avslutar")
+        await voice.leave()
+        await sip.stop()
+        await gateway.close()
+        gateway_task.cancel()
+        stop_task.cancel()
+
+
+def main() -> None:
+    try:
+        cfg = Config.from_env()
+    except ConfigError as exc:
+        sys.exit(f"Fel i inställningarna: {exc}")
+    logging.basicConfig(level=cfg.log_level, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
+    try:
+        asyncio.run(run(cfg))
+    except (FatalGatewayError, RuntimeError) as exc:
+        sys.exit(f"Avbryter: {exc}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,153 @@
+"""Kör bryggan mot en lokal Asterisk. Hoppas över om RUN_ASTERISK inte är satt.
+
+Asterisk spelar uppringaren (en ton) och spelar in vad den hör.
+"""
+import asyncio
+import glob
+import os
+import signal
+import subprocess
+import wave
+
+import pytest
+
+from bridge.__main__ import run
+from bridge.config import Config
+from tests.fakes import FakeGateway, FakeRoom, level
+
+pytestmark = pytest.mark.skipif("RUN_ASTERISK" not in os.environ, reason="kräver Asterisk")
+
+
+def ast(cmd):
+    return subprocess.run(["asterisk", "-rx", cmd], capture_output=True, text=True).stdout
+
+
+async def until(cond, timeout=10):
+    async with asyncio.timeout(timeout):
+        while not cond():
+            await asyncio.sleep(0.05)
+
+
+def heard(name):
+    """Vad Asterisk tog emot från bryggan, utan den första sekunden."""
+    with wave.open(f"/tmp/ast/{name}-rx.wav") as w:
+        rate = w.getframerate()
+        return w.readframes(w.getnframes())[rate * 2:], rate
+
+
+def call(ext):
+    ast(f"channel originate PJSIP/fluxer extension {ext}@test")
+
+
+def channels():
+    return ast("core show channels count").split()[0]
+
+
+def scenario(coro, **overrides):
+    async def main():
+        FakeRoom.instances.clear()
+        for f in glob.glob("/tmp/ast/*"):
+            os.remove(f)
+        fake = FakeGateway()
+        cfg = Config(
+            fluxer_url="", gateway_url=await fake.start(), bot_token="t", guild_id="10", channel_id="20",
+            sip_server="127.0.0.1", sip_server_port=5060, sip_user="fluxer", sip_password="hemligt",
+            leave_delay=1, **overrides,
+        )
+        task = asyncio.create_task(run(cfg, room_class=FakeRoom))
+        try:
+            await until(lambda: task.done() or "Contact:  fluxer/sip" in ast("pjsip show aor fluxer"))
+            await coro(fake)
+        finally:
+            ast("channel request hangup all")
+            os.kill(os.getpid(), signal.SIGTERM)
+            await asyncio.wait_for(task, 15)
+        assert "Contact:  fluxer/sip" not in ast("pjsip show aor fluxer")  # avregistrerad
+    asyncio.run(main())
+
+
+def test_two_way_audio_two_callers_and_leave():
+    async def go(fake):
+        call("talk1000")
+        await until(lambda: FakeRoom.instances)
+        call("talk1500")
+        await until(lambda: channels() == "2")
+        await asyncio.sleep(5)
+        room = FakeRoom.instances[0]
+        sent = bytes(room.sent[-3 * 32000:])
+        ast("channel request hangup all")
+        await until(lambda: room.closed)
+        await until(lambda: fake.voice[-1]["channel_id"] is None)
+        assert len(FakeRoom.instances) == 1
+
+        print("kanalen hör", {f: round(level(sent, 16000, f)) for f in (440, 1000, 1500)})
+        # Kanalen hör båda uppringarna men inte sitt eget eko.
+        assert level(sent, 16000, 1000) > 1000 and level(sent, 16000, 1500) > 1000
+        assert level(sent, 16000, 440) < 50
+        # Uppringarna hör kanalen och varandra, men inte sig själva.
+        for own, other in ((1000, 1500), (1500, 1000)):
+            pcm, rate = heard(f"talk{own}")
+            print(own, "hör", rate, {f: round(level(pcm, rate, f)) for f in (440, 1000, 1500)})
+            assert level(pcm, rate, 440) > 3000
+            assert level(pcm, rate, other) > 500
+            assert level(pcm, rate, own) < 50
+    scenario(go)
+
+
+def test_pin():
+    async def go(fake):
+        call("code1234")
+        await asyncio.sleep(4)
+        assert channels() == "1"  # får försöka igen
+        assert not FakeRoom.instances  # fel PIN: inte ens boten går in
+        ast("channel request hangup all")
+        await asyncio.sleep(1)
+        call("code4711")
+        await until(lambda: FakeRoom.instances)
+        await asyncio.sleep(3)
+        assert level(FakeRoom.instances[0].sent[-32000:], 16000, 1000) > 1000
+    scenario(go, pin="4711")
+
+
+def test_refused_join_and_caller_filter():
+    async def go(fake):
+        fake.error = {"code": "VOICE_PERMISSION_DENIED"}
+        call("talk1000")
+        await until(lambda: fake.voice)
+        await until(lambda: channels() == "0")
+    scenario(go)
+
+    async def blocked(fake):
+        call("talk1000")
+        await asyncio.sleep(2)
+        assert channels() == "0" and not fake.voice
+    scenario(blocked, allowed_callers=["123"])
+
+
+def test_many_short_calls():
+    # Provocerar fram fel i hur PJSIP-objekten skapas och frigörs.
+    async def go(fake):
+        for i in range(25):
+            call("talk1000")
+            await asyncio.sleep(0.05 * (i % 5))
+            if i % 3 == 2:
+                ast("channel request hangup all")
+        ast("channel request hangup all")
+        await until(lambda: channels() == "0")
+        await asyncio.sleep(2)
+        call("talk1000")
+        await until(lambda: FakeRoom.instances and not FakeRoom.instances[-1].closed)
+        await asyncio.sleep(3)
+        assert level(FakeRoom.instances[-1].sent[-32000:], 16000, 1000) > 1000
+    scenario(go)
+
+
+def test_kick_hangs_up():
+    async def go(fake):
+        call("talk1000")
+        await until(lambda: FakeRoom.instances)
+        await asyncio.sleep(1)
+        assert channels() == "1"
+        await fake.dispatch("VOICE_STATE_UPDATE", {"user_id": "99", "connection_id": "c1", "channel_id": None})
+        await until(lambda: channels() == "0")
+    scenario(go)

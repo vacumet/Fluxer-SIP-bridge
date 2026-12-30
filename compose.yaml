@@ -1,0 +1,7 @@
+services:
+  fluxer-sip-bridge:
+    build: .
+    env_file: .env
+    # SIP och RTP mår bäst utan Dockers adressöversättning.
+    network_mode: host
+    restart: unless-stopped
