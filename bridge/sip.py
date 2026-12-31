@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""The SIP side: a PJSIP client that registers with Asterisk and answers calls.
+"""The SIP side: a PJSIP client that registers with Asterisk, answers calls and dials.
 
 All control of PJSIP happens in its own thread. The rest of the program sends commands
 to it and gets events back on the asyncio loop.
@@ -14,6 +14,7 @@ import socket
 import threading
 import time
 from typing import Callable
+from urllib.parse import unquote
 
 import pjsua2 as pj
 
@@ -49,10 +50,12 @@ class _FluxerPort(pj.AudioMediaPort):
 
 
 class _Call(pj.Call):
-    def __init__(self, client: "SipClient", acc: pj.Account, call_id: int) -> None:
+    def __init__(
+        self, client: "SipClient", acc: pj.Account, key: int, call_id: int = pj.PJSUA_INVALID_ID
+    ) -> None:
         super().__init__(acc, call_id)
         self.client = client
-        self.key = next(client.keys)  # PJSIP reuses its own call numbers
+        self.key = key  # our own, because PJSIP reuses its call numbers
         self.bridged = False
         self.audio: pj.AudioMedia | None = None
         self.tones: pj.ToneGenerator | None = None
@@ -61,6 +64,8 @@ class _Call(pj.Call):
         info = self.getInfo()
         if info.state == pj.PJSIP_INV_STATE_DISCONNECTED:
             self.client.call_ended(self, info.lastStatusCode, info.lastReason)
+        elif info.state == pj.PJSIP_INV_STATE_CONFIRMED:
+            self.client.emit(self.client.on_answered, self.key)
 
     def onCallMediaState(self, prm: pj.OnCallMediaStateParam) -> None:
         self.audio = None
@@ -105,11 +110,12 @@ class SipClient:
         self._started: asyncio.Future = loop.create_future()
         self._calls: dict[int, _Call] = {}
         self._thread = threading.Thread(target=self._run, name="sip", daemon=True)
-        self.keys = itertools.count(1)
+        self._keys = itertools.count(1)
         self.registered = False
         self.on_call: Callable[[int, str], None] = lambda call, caller: None
         self.on_dtmf: Callable[[int, str], None] = lambda call, digit: None
-        self.on_ended: Callable[[int], None] = lambda call: None
+        self.on_answered: Callable[[int], None] = lambda call: None
+        self.on_ended: Callable[[int, int, str], None] = lambda call, code, reason: None
 
     # Called from asyncio
 
@@ -120,6 +126,22 @@ class SipClient:
     async def stop(self) -> None:
         self._stop.set()
         await asyncio.to_thread(self._thread.join, 10)
+
+    def new_key(self) -> int:
+        return next(self._keys)
+
+    def dial(self, key: int, number: str) -> None:
+        """Calls a number through Asterisk. The call is bridged as soon as it has audio."""
+        def action() -> None:
+            call = _Call(self, self._account, key)
+            call.bridged = True  # lets the channel hear announcements before the answer
+            self._calls[key] = call
+            try:
+                call.makeCall(f"sip:{number}@{self._remote}", pj.CallOpParam(True))
+            except pj.Error as exc:
+                self._calls.pop(key, None)
+                self.emit(self.on_ended, key, 0, exc.reason)
+        self._commands.put(action)
 
     def ringing(self, key: int) -> None:
         self._do(key, lambda call: self._answer(call, 180))
@@ -248,7 +270,8 @@ class SipClient:
         suffix = "" if cfg.sip_transport == "udp" else f";transport={cfg.sip_transport}"
         acc = pj.AccountConfig()
         acc.idUri = f"sip:{cfg.sip_user}@{cfg.sip_server}"
-        acc.regConfig.registrarUri = f"sip:{cfg.sip_server}:{cfg.sip_server_port}{suffix}"
+        self._remote = f"{cfg.sip_server}:{cfg.sip_server_port}{suffix}"
+        acc.regConfig.registrarUri = f"sip:{self._remote}"
         acc.regConfig.timeoutSec = 300
         acc.regConfig.retryIntervalSec = acc.regConfig.firstRetryIntervalSec = 15
         acc.sipConfig.authCreds.append(pj.AuthCredInfo("digest", "*", cfg.sip_user, 0, cfg.sip_password))
@@ -266,7 +289,7 @@ class SipClient:
         return peers
 
     def incoming(self, account: pj.Account, prm: pj.OnIncomingCallParam) -> None:
-        call = _Call(self, account, prm.callId)
+        call = _Call(self, account, self.new_key(), prm.callId)
         self._calls[call.key] = call
         source = prm.rdata.srcAddress.rsplit(":", 1)[0].strip("[]")
         if source not in self._peers:
@@ -274,14 +297,14 @@ class SipClient:
             self.hangup(call.key, 403)
             return
         match = re.search(r"sips?:([^@>;]+)@", call.getInfo().remoteUri)
-        self.emit(self.on_call, call.key, match.group(1) if match else "unknown")
+        self.emit(self.on_call, call.key, unquote(match.group(1)) if match else "unknown")
 
     def call_ended(self, call: _Call, code: int, reason: str) -> None:
         log.info("Call %s ended (%s %s)", call.key, code, reason)
 
         # The object must not be freed inside its own callback.
         self._commands.put(lambda: self._calls.pop(call.key, None))
-        self.emit(self.on_ended, call.key)
+        self.emit(self.on_ended, call.key, code, reason)
 
     def media_ready(self, call: _Call) -> None:
         if call.tones:

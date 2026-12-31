@@ -3,6 +3,7 @@ import asyncio
 import json
 
 import numpy as np
+from aiohttp import web
 from websockets.asyncio.server import serve
 
 from bridge.audio import FRAME_SAMPLES, RATE
@@ -17,10 +18,45 @@ class FakeGateway:
         self.error = None
         self.connections = 0
         self.seq = 0
+        self.posts, self.http_errors = [], []
+
+    async def start_api(self):
+        """The part of the HTTP API that the bridge uses. Returns the instance URL."""
+        async def discovery(request):
+            base = f"http://{request.host}"
+            return web.json_response({"endpoints": {
+                "gateway": self.url, "api": f"{base}/private", "api_public": f"{base}/api"}})
+
+        async def create_message(request):
+            assert request.headers["Authorization"] == "Bot t"
+            if self.http_errors:
+                status = self.http_errors.pop(0)
+                return web.json_response({}, status=status, headers={"Retry-After": "1"})
+            self.posts.append((request.match_info["channel"], await request.json()))
+            return web.json_response({"id": "1"})
+
+        app = web.Application()
+        app.router.add_get("/.well-known/fluxer", discovery)
+        app.router.add_post("/api/v1/channels/{channel}/messages", create_message)
+        self.runner = web.AppRunner(app)
+        await self.runner.setup()
+        site = web.TCPSite(self.runner, "127.0.0.1", 0)
+        await site.start()
+        return f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
+
+    @property
+    def texts(self):
+        return [body["content"] for _, body in self.posts]
+
+    async def say(self, text, channel="20", bot=False, roles=()):
+        await self.dispatch("MESSAGE_CREATE", {
+            "channel_id": channel, "guild_id": "10", "content": text,
+            "author": {"id": "5", "bot": bot}, "member": {"roles": list(roles)}})
 
     async def start(self):
         self.server = await serve(self._client, "127.0.0.1", 0)
-        return f"ws://127.0.0.1:{self.server.sockets[0].getsockname()[1]}/"
+        self.url = f"ws://127.0.0.1:{self.server.sockets[0].getsockname()[1]}/"
+        return self.url
 
     async def dispatch(self, name, data):
         self.seq += 1

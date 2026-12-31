@@ -20,7 +20,7 @@ FATAL_CLOSE = {
     4012: "the instance does not support gateway version 1",
 }
 IGNORED_EVENTS = [
-    "TYPING_START", "PRESENCE_UPDATE", "MESSAGE_CREATE", "MESSAGE_UPDATE", "MESSAGE_DELETE",
+    "TYPING_START", "PRESENCE_UPDATE", "MESSAGE_UPDATE", "MESSAGE_DELETE",
     "MESSAGE_REACTION_ADD", "MESSAGE_REACTION_REMOVE",
 ]
 
@@ -29,16 +29,18 @@ class FatalGatewayError(Exception):
     pass
 
 
-async def discover_gateway(instance_url: str) -> str:
+async def discover_endpoints(instance_url: str) -> dict[str, str]:
+    """Looks up the public service URLs of a Fluxer instance."""
     url = f"{instance_url}/.well-known/fluxer"
     async with aiohttp.ClientSession(trust_env=True) as http:
         async with http.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
             resp.raise_for_status()
             doc = await resp.json(content_type=None)
     try:
-        return doc["endpoints"]["gateway"]
+        doc["endpoints"]["gateway"]
     except (KeyError, TypeError):
         raise FatalGatewayError(f"{url} has no endpoints.gateway") from None
+    return doc["endpoints"]
 
 
 def _with_params(url: str) -> str:
@@ -59,6 +61,7 @@ class Gateway:
         self._ready = asyncio.Event()
         self.user_id: str | None = None
         self.on_event: Callable[[str, dict], None] = lambda name, data: None
+        self.on_message: Callable[[dict], None] = lambda data: None
         self.on_error: Callable[[dict], None] = lambda data: None
         self.on_new_session: Callable[[], None] = lambda: None
 
@@ -67,7 +70,7 @@ class Gateway:
         while True:
             try:
                 if not self._url:
-                    self._url = await discover_gateway(self._instance_url)
+                    self._url = (await discover_endpoints(self._instance_url))["gateway"]
                     log.info("Gateway: %s", self._url)
                 await self._connection()
             except ConnectionClosed as exc:
@@ -145,6 +148,8 @@ class Gateway:
             elif name == "RESUMED":
                 self._ready.set()
                 log.info("Gateway session resumed")
+            elif name == "MESSAGE_CREATE":
+                self.on_message(data)
             elif isinstance(data, dict):
                 self.on_event(name, data)
         elif op == 1:

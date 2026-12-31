@@ -3,8 +3,10 @@
 import asyncio
 import hmac
 import logging
+import re
 from dataclasses import dataclass, field
 
+from .chat import Chat
 from .config import Config
 from .sip import SipClient
 from .voice import VoiceError, VoiceSession
@@ -14,29 +16,118 @@ log = logging.getLogger("bridge")
 PIN_TIMEOUT = 20
 PIN_ATTEMPTS = 3
 
+# Digits and * only, so that a chat message can never become some other SIP address.
+NUMBER = re.compile(r"\+?[0-9*]{1,20}", re.ASCII)
+
+
+def parse_number(text: str) -> str | None:
+    """Returns the number without common separators, or None if it is not a number."""
+    number = re.sub(r"[\s()/.-]", "", text)
+    return number if NUMBER.fullmatch(number) else None
+
+
+def printable(text: str) -> str:
+    """Keeps text from the telephone side from being read as formatting, links or mentions."""
+    text = re.sub(r"[^\w +#*.-]", "", text)[:64].strip()
+    return re.sub(r"([*_])", r"\\\1", text) or "unknown"
+
 
 @dataclass
 class CallState:
-    caller: str
+    number: str
+    outgoing: bool = False
+    dialed: bool = False
+    answered: asyncio.Event = field(default_factory=asyncio.Event)
     digits: asyncio.Queue = field(default_factory=asyncio.Queue)
     task: asyncio.Task | None = None
 
 
 class Bridge:
-    def __init__(self, cfg: Config, sip: SipClient, voice: VoiceSession) -> None:
+    def __init__(self, cfg: Config, sip: SipClient, voice: VoiceSession, chat: Chat) -> None:
         self._cfg = cfg
         self._sip = sip
         self._voice = voice
+        self._chat = chat
         self._calls: dict[int, CallState] = {}
         self._leaving: asyncio.Task | None = None
         sip.on_call = self._on_call
         sip.on_dtmf = self._on_dtmf
+        sip.on_answered = self._on_answered
         sip.on_ended = self._on_ended
 
     def voice_lost(self, reason: str) -> None:
         log.warning("Hanging up all calls: %s", reason)
-        for key in self._calls:
+        for key in list(self._calls):
+            self._hangup(key)
+
+    # Commands in the text chat of the voice channel
+
+    def on_message(self, message: dict) -> None:
+        author = message.get("author") or {}
+        text = message.get("content") or ""
+        prefix = self._cfg.command_prefix
+        if (
+            str(message.get("channel_id")) != self._cfg.channel_id
+            or author.get("bot")
+            or message.get("webhook_id")
+            or not text.startswith(prefix)
+        ):
+            return
+        command, _, argument = text[len(prefix):].strip().partition(" ")
+        action = {"call": self._command_call, "hangup": self._command_hangup}.get(command.lower())
+        if not action:
+            return
+        roles = (message.get("member") or {}).get("roles") or []
+        if self._cfg.dial_roles and not set(self._cfg.dial_roles) & {str(r) for r in roles}:
+            log.warning("User %s may not use %s%s", author.get("id"), prefix, command)
+            self._chat.post("You do not have a role that may make calls.")
+            return
+        log.info("User %s: %s%s %r", author.get("id"), prefix, command, argument[:64])
+        action(argument.strip())
+
+    def _command_call(self, argument: str) -> None:
+        number = parse_number(argument)
+        if not number:
+            self._chat.post(f"Usage: `{self._cfg.command_prefix}call <number>`")
+            return
+        if len(self._calls) >= self._cfg.max_calls:
+            self._chat.post("All lines are busy.")
+            return
+        key = self._sip.new_key()
+        state = self._calls[key] = CallState(number, outgoing=True)
+        state.task = asyncio.create_task(self._dial(key, state))
+
+    def _command_hangup(self, argument: str) -> None:
+        number = parse_number(argument) if argument else None
+        keys = [k for k, s in self._calls.items() if not argument or s.number == number]
+        if not keys:
+            self._chat.post("There is no such call." if argument else "There are no calls.")
+        for key in keys:
+            self._hangup(key)
+
+    async def _dial(self, key: int, state: CallState) -> None:
+        self._chat.post(f"Calling: {printable(state.number)}")
+        try:
+            await asyncio.shield(asyncio.ensure_future(self._voice.join()))
+        except VoiceError as exc:
+            log.error("Could not join the voice channel: %s", exc)
+            self._on_ended(key, 0, "could not join the voice channel")
+            return
+        state.dialed = True
+        self._sip.dial(key, state.number)
+        try:
+            await asyncio.wait_for(state.answered.wait(), self._cfg.dial_timeout)
+        except asyncio.TimeoutError:
             self._sip.hangup(key)
+
+    def _hangup(self, key: int) -> None:
+        state = self._calls[key]
+        if state.outgoing and not state.dialed:
+            self._on_ended(key, 0, "cancelled")  # the SIP side does not know the call yet
+        else:
+            self._sip.hangup(key)
+
+    # Events from the SIP side
 
     def _on_call(self, key: int, caller: str) -> None:
         allowed = self._cfg.allowed_callers
@@ -51,15 +142,22 @@ class Bridge:
         log.info("Call %s from %s", key, caller)
         state = CallState(caller)
         self._calls[key] = state
+        self._chat.post(f"Call from: {printable(caller)}")
         state.task = asyncio.create_task(self._handle(key, state))
 
     def _on_dtmf(self, key: int, digit: str) -> None:
         if key in self._calls:
             self._calls[key].digits.put_nowait(digit)
 
-    def _on_ended(self, key: int) -> None:
+    def _on_answered(self, key: int) -> None:
+        if key in self._calls:
+            self._calls[key].answered.set()
+
+    def _on_ended(self, key: int, code: int, reason: str) -> None:
         state = self._calls.pop(key, None)
-        if state and state.task:
+        if state and state.outgoing and not state.answered.is_set():
+            self._chat.post(f"No connection to {printable(state.number)}: {printable(reason)}")
+        if state and state.task and state.task is not asyncio.current_task():
             state.task.cancel()
         if not self._calls and not self._leaving:
             self._leaving = asyncio.create_task(self._leave_when_idle())
@@ -67,7 +165,8 @@ class Bridge:
     async def _leave_when_idle(self) -> None:
         try:
             await asyncio.sleep(self._cfg.leave_delay)
-            if not self._calls and self._voice.connected:
+            if not self._calls:
+                # Also when not connected: a join may still be under way.
                 await self._voice.leave()
                 log.info("No calls left, the bot has left the channel")
         finally:
@@ -85,7 +184,7 @@ class Bridge:
             self._sip.answer(key)
             answered = True
             if not await self._check_pin(key, state):
-                log.warning("Call %s from %s: wrong or no PIN", key, state.caller)
+                log.warning("Call %s from %s: wrong or no PIN", key, state.number)
                 await self._reject(key)
                 return
         else:

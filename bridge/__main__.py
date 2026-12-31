@@ -6,6 +6,7 @@ import sys
 
 from .app import Bridge
 from .audio import Mixer, Uplink
+from .chat import Chat
 from .config import Config, ConfigError
 from .gateway import FatalGatewayError, Gateway
 from .room import LiveKitRoom
@@ -31,7 +32,9 @@ async def run(cfg: Config, room_class: type = LiveKitRoom) -> None:
         room_factory=lambda on_lost: room_class(mixer, uplink, on_lost),
         on_lost=lambda reason: bridge.voice_lost(reason),
     )
-    bridge = Bridge(cfg, sip, voice)
+    chat = Chat(cfg.bot_token, cfg.channel_id, instance_url=cfg.fluxer_url, api_url=cfg.api_url)
+    bridge = Bridge(cfg, sip, voice, chat)
+    gateway.on_message = bridge.on_message
 
     gateway_task = asyncio.create_task(gateway.run())
     stop_task = asyncio.create_task(stop.wait())
@@ -44,6 +47,7 @@ async def run(cfg: Config, room_class: type = LiveKitRoom) -> None:
         log.info("Shutting down")
         await voice.leave()
         await sip.stop()
+        await chat.close()
         await gateway.close()
         gateway_task.cancel()
         stop_task.cancel()

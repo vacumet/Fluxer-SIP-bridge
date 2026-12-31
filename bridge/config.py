@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Settings from environment variables."""
 import os
+import re
 from dataclasses import dataclass, field
 
 
@@ -50,6 +51,10 @@ class Config:
     allowed_callers: list[str] = field(default_factory=list)
     max_calls: int = 10
     leave_delay: int = 3
+    api_url: str = ""
+    command_prefix: str = "!"
+    dial_roles: list[str] = field(default_factory=list)
+    dial_timeout: int = 60
     log_level: str = "INFO"
     sip_log_level: int = 1
 
@@ -67,6 +72,9 @@ class Config:
         max_calls = _int("MAX_CALLS", 10)
         if not 1 <= max_calls <= 30:
             raise ConfigError("MAX_CALLS must be 1-30")
+        prefix = _opt("COMMAND_PREFIX", "!")
+        if re.search(r"\s", prefix):
+            raise ConfigError("COMMAND_PREFIX must not contain spaces")
         return cls(
             fluxer_url=url,
             gateway_url=gateway,
@@ -85,6 +93,10 @@ class Config:
             allowed_callers=_list("ALLOWED_CALLERS"),
             max_calls=max_calls,
             leave_delay=_int("LEAVE_DELAY", 3),
+            api_url=_opt("FLUXER_API_URL").rstrip("/"),
+            command_prefix=prefix,
+            dial_roles=_list("DIAL_ROLES"),
+            dial_timeout=_int("DIAL_TIMEOUT", 60),
             log_level=_opt("LOG_LEVEL", "INFO").upper(),
             sip_log_level=_int("SIP_LOG_LEVEL", 1),
         )

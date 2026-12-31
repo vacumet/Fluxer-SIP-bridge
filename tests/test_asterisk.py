@@ -49,8 +49,9 @@ def scenario(coro, **overrides):
         for f in glob.glob("/tmp/ast/*"):
             os.remove(f)
         fake = FakeGateway()
+        await fake.start()
         cfg = Config(
-            fluxer_url="", gateway_url=await fake.start(), bot_token="t", guild_id="10", channel_id="20",
+            fluxer_url=await fake.start_api(), gateway_url="", bot_token="t", guild_id="10", channel_id="20",
             sip_server="127.0.0.1", sip_server_port=5060, sip_user="fluxer", sip_password="secret",
             leave_delay=1, **overrides,
         )
@@ -92,6 +93,52 @@ def test_two_way_audio_two_callers_and_leave():
             assert level(pcm, rate, other) > 500
             assert level(pcm, rate, own) < 50
     scenario(go)
+
+
+def test_caller_is_announced():
+    async def go(fake):
+        ast("channel originate Local/cid0701234567@test extension talk1000@test")
+        await until(lambda: fake.posts)
+        channel, body = fake.posts[0]
+        assert channel == "20" and body["content"] == "Call from: 0701234567"
+        assert body["allowed_mentions"] == {"parse": []}
+    scenario(go)
+
+
+def test_dial_from_chat():
+    async def go(fake):
+        await fake.say("!call 070-123 45 67")
+        await until(lambda: glob.glob("/tmp/ast/dialed-rx.wav"))
+        await asyncio.sleep(4)
+        room = FakeRoom.instances[0]
+        assert level(room.sent[-2 * 32000:], 16000, 1000) > 1000
+        await fake.say("!hangup")
+        await until(lambda: channels() == "0")
+        pcm, rate = heard("dialed")
+        assert level(pcm, rate, 440) > 1000
+        await until(lambda: room.closed)
+        assert fake.texts == ["Calling: 0701234567"]
+    scenario(go)
+
+
+def test_dial_failures_and_cancel():
+    async def go(fake):
+        await fake.say("!call 2001")  # busy
+        await until(lambda: len(fake.posts) == 2)
+        await fake.say("!call 999")  # not in the dialplan
+        await until(lambda: len(fake.posts) == 4)
+        await fake.say("!call 2002")  # rings without an answer until DIAL_TIMEOUT
+        await until(lambda: channels() == "1")
+        await until(lambda: len(fake.posts) == 6)
+        await until(lambda: channels() == "0")
+        await fake.say("!call 2002")
+        await until(lambda: channels() == "1")
+        await fake.say("!hangup 2002")
+        await until(lambda: len(fake.posts) == 8)
+        print(fake.texts)
+        assert "Busy" in fake.texts[1] and "Not Found" in fake.texts[3]
+        await until(lambda: FakeRoom.instances[-1].closed)
+    scenario(go, dial_timeout=3)
 
 
 def test_pin():
