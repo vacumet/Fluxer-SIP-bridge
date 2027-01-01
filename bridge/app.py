@@ -3,9 +3,11 @@
 import asyncio
 import hmac
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Callable
 
+from .calls import Call, CallLog
 from .chat import Chat
 from .config import Config
 from .fax import FaxService
@@ -17,13 +19,16 @@ log = logging.getLogger("bridge")
 
 PIN_TIMEOUT = 20
 PIN_ATTEMPTS = 3
+HISTORY_DEFAULT, HISTORY_MAX = 10, 25
 
 
 @dataclass
 class CallState:
     number: str
+    entry: Call
     outgoing: bool = False
     dialed: bool = False
+    hung_up: bool = False  # by a command
     answered: asyncio.Event = field(default_factory=asyncio.Event)
     digits: asyncio.Queue = field(default_factory=asyncio.Queue)
     task: asyncio.Task | None = None
@@ -32,12 +37,13 @@ class CallState:
 class Bridge:
     def __init__(
         self, cfg: Config, sip: SipClient, voice: VoiceSession, chat: Chat,
-        fax: FaxService | None = None,
+        calls: CallLog, fax: FaxService | None = None,
     ) -> None:
         self._cfg = cfg
         self._sip = sip
         self._voice = voice
         self._chat = chat
+        self._log = calls
         self._fax = fax
         self._calls: dict[int, CallState] = {}
         self._leaving: asyncio.Task | None = None
@@ -51,7 +57,7 @@ class Bridge:
         for key in list(self._calls):
             self._hangup(key)
 
-    # Commands in the text chat of the voice channel
+    # Commands in the chat
 
     def on_message(self, message: dict) -> None:
         author = message.get("author") or {}
@@ -66,12 +72,26 @@ class Bridge:
         ):
             return
         command, _, argument = text[len(prefix):].strip().partition(" ")
-        actions: dict[str, Callable[[str], None]] = {}
+        command, argument = command.lower(), argument.strip()
+        if channel != self._cfg.channel_id and self._fax is None:
+            return
+        # Showing calls needs no role: everyone who reads the chat sees the numbers anyway.
+        if command in ("calls", "history", "help"):
+            text = {
+                "calls": lambda: self._log.current_text(self._kinds(channel)),
+                "history": lambda: self._history(argument, channel),
+                "help": lambda: self._help(channel),
+            }[command]()
+            self._chat.post(text, channel=channel)
+            return
+        actions: dict[str, Callable[[], None]] = {
+            "hangup": lambda: self._command_hangup(argument, channel),
+        }
         if channel == self._cfg.channel_id:
-            actions = {"call": self._command_call, "hangup": self._command_hangup}
+            actions["call"] = lambda: self._command_call(argument)
         if self._fax is not None and channel == self._cfg.fax_channel_id:
-            actions["fax"] = lambda text: self._command_fax(text, message)
-        action = actions.get(command.lower())
+            actions["fax"] = lambda: self._command_fax(argument, message)
+        action = actions.get(command)
         if not action:
             return
         roles = (message.get("member") or {}).get("roles") or []
@@ -80,7 +100,41 @@ class Bridge:
             self._chat.post("You do not have a role that may make calls.", channel=channel)
             return
         log.info("User %s: %s%s %r", author.get("id"), prefix, command, argument[:64])
-        action(argument.strip())
+        action()
+
+    def _kinds(self, channel: str) -> set[str]:
+        """The kinds of calls a channel may see and hang up.
+
+        With a fax channel of its own, faxes show only there, since fewer people may read it.
+        """
+        return {"voice", "fax"} if channel == self._cfg.fax_channel_id else {"voice"}
+
+    def _history(self, argument: str, channel: str) -> str:
+        count = HISTORY_DEFAULT
+        if argument:
+            if not re.fullmatch(r"[0-9]{1,4}", argument) or int(argument) == 0:
+                return f"Usage: `{self._cfg.command_prefix}history [count]`"
+            count = min(int(argument), HISTORY_MAX)
+        return self._log.history_text(count, self._kinds(channel))
+
+    def _help(self, channel: str) -> str:
+        p = self._cfg.command_prefix
+        lines = []
+        if channel == self._cfg.channel_id:
+            lines.append(f"`{p}call <number>` calls a number from the voice channel")
+        if self._fax is not None and channel == self._cfg.fax_channel_id:
+            lines.append(f"`{p}fax <number>` sends the attached images as a fax")
+        lines += [
+            f"`{p}calls` lists the current calls with their ID, number and duration",
+            f"`{p}hangup <number or ID>` ends one call, for example `{p}hangup #12`",
+            f"`{p}hangup` ends all calls",
+            f"`{p}history [count]` shows earlier calls, {HISTORY_DEFAULT} if you give no count "
+            f"and at most {HISTORY_MAX}",
+            f"`{p}help` shows this text",
+        ]
+        if self._cfg.dial_roles:
+            lines.append("Calling, faxing and hanging up need a certain role.")
+        return "\n".join(["**Commands**", *lines])
 
     def _command_call(self, argument: str) -> None:
         number = parse_number(argument)
@@ -91,16 +145,21 @@ class Bridge:
             self._chat.post("All lines are busy.")
             return
         key = self._sip.new_key()
-        state = self._calls[key] = CallState(number, outgoing=True)
+        entry = self._log.start("voice", number, True, lambda: self._hangup(key, True))
+        state = self._calls[key] = CallState(number, entry, outgoing=True)
         state.task = asyncio.create_task(self._dial(key, state))
 
-    def _command_hangup(self, argument: str) -> None:
-        number = parse_number(argument) if argument else None
-        keys = [k for k, s in self._calls.items() if not argument or s.number == number]
-        if not keys:
-            self._chat.post("There is no such call." if argument else "There are no calls.")
-        for key in keys:
-            self._hangup(key)
+    def _command_hangup(self, argument: str, channel: str) -> None:
+        kinds = self._kinds(channel)
+        calls = self._log.find(argument, kinds) if argument else self._log.current(kinds)
+        if not calls:
+            self._chat.post(
+                "There is no such call." if argument else "There are no calls.", channel=channel)
+            return
+        names = ", ".join(f"#{c.id} ({printable(c.number)})" for c in calls)
+        self._chat.post(f"Hanging up: {names}", channel=channel)
+        for call in calls:
+            call.hang_up()
 
     def _command_fax(self, argument: str, message: dict) -> None:
         assert self._fax is not None
@@ -128,8 +187,12 @@ class Bridge:
         except asyncio.TimeoutError:
             self._sip.hangup(key)
 
-    def _hangup(self, key: int) -> None:
-        state = self._calls[key]
+    def _hangup(self, key: int, by_command: bool = False) -> None:
+        state = self._calls.get(key)
+        if not state:
+            return
+        if by_command:
+            state.hung_up = True
         if state.outgoing and not state.dialed:
             self._on_ended(key, 0, "cancelled")  # the SIP side does not know the call yet
         else:
@@ -148,7 +211,8 @@ class Bridge:
             self._sip.hangup(key, 486)
             return
         log.info("Call %s from %s", key, caller)
-        state = CallState(caller)
+        entry = self._log.start("voice", caller, False, lambda: self._hangup(key, True))
+        state = CallState(caller, entry)
         self._calls[key] = state
         self._chat.post(f"Call from: {printable(caller)}")
         state.task = asyncio.create_task(self._handle(key, state))
@@ -160,11 +224,18 @@ class Bridge:
     def _on_answered(self, key: int) -> None:
         if key in self._calls:
             self._calls[key].answered.set()
+            self._calls[key].entry.answer()
 
     def _on_ended(self, key: int, code: int, reason: str) -> None:
         state = self._calls.pop(key, None)
-        if state and state.outgoing and not state.answered.is_set():
-            self._chat.post(f"No connection to {printable(state.number)}: {printable(reason)}")
+        if state:
+            answered = state.answered.is_set()
+            self._log.end(
+                state.entry,
+                "hung up by command" if state.hung_up
+                else reason if state.outgoing and not answered else "")
+            if state.outgoing and not answered and not state.hung_up:
+                self._chat.post(f"No connection to {printable(state.number)}: {printable(reason)}")
         if state and state.task and state.task is not asyncio.current_task():
             state.task.cancel()
         if not self._calls and not self._leaving:
@@ -193,6 +264,7 @@ class Bridge:
             answered = True
             if not await self._check_pin(key, state):
                 log.warning("Call %s from %s: wrong or no PIN", key, state.number)
+                state.entry.result = "wrong or no PIN"
                 await self._reject(key)
                 return
         else:

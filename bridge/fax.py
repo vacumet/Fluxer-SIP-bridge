@@ -4,13 +4,16 @@ import asyncio
 import logging
 import tempfile
 import time
+from dataclasses import dataclass
+from typing import Coroutine
 
 import aiohttp
 
+from .calls import Call, CallLog
 from .chat import Chat
 from .config import Config
 from .fax_image import FaxImageError, decode_page, encode_page
-from .fax_modem import FaxError, FaxModem, ModemError, ReceivedFax
+from .fax_modem import FaxError, FaxModem, ModemError, ModemStuck, ReceivedFax
 from .numbers import printable
 
 log = logging.getLogger("fax")
@@ -21,11 +24,20 @@ MAX_FILE = 25 * 1024 * 1024
 FILES_PER_MESSAGE = 10
 
 
+@dataclass
+class Job:
+    call: Call
+    attachments: list[dict]
+
+
 class FaxService:
-    def __init__(self, cfg: Config, chat: Chat) -> None:
+    def __init__(self, cfg: Config, chat: Chat, calls: CallLog) -> None:
         self._cfg = cfg
         self._chat = chat
-        self._jobs: asyncio.Queue[tuple[str, list[dict]]] = asyncio.Queue(MAX_QUEUE)
+        self._log = calls
+        self._queue: list[Job] = []
+        self._wake = asyncio.Event()
+        self._active: tuple[Call, asyncio.Task] | None = None
 
     def _post(self, text: str, files: list[tuple[str, bytes]] | None = None) -> None:
         self._chat.post(text, files or [], self._cfg.fax_channel_id)
@@ -34,11 +46,12 @@ class FaxService:
         if len(attachments) > MAX_PAGES:
             self._post(f"A fax can have at most {MAX_PAGES} pages.")
             return
-        try:
-            self._jobs.put_nowait((number, attachments))
-        except asyncio.QueueFull:
+        if len(self._queue) >= MAX_QUEUE:
             self._post("Too many faxes are waiting. Try again later.")
             return
+        call = self._log.start("fax", number, True, lambda: self._hang_up(call), state="waiting")
+        self._queue.append(Job(call, attachments))
+        self._wake.set()
         pages = f"{len(attachments)} page{'s' if len(attachments) > 1 else ''}"
         self._post(f"Sending fax to: {printable(number)} ({pages})")
 
@@ -49,14 +62,20 @@ class FaxService:
             started = time.monotonic()
             with tempfile.TemporaryDirectory(prefix="fax-") as home:
                 modem = self._make_modem(home)
+                stuck = False
                 try:
                     await modem.start()
                     log.info("Fax modem started")
                     await self._serve(modem)
+                except ModemStuck as exc:
+                    log.warning("Fax modem: %s", exc)
+                    stuck = True
                 except ModemError as exc:
                     log.error("Fax modem: %s", exc)
                 finally:
                     await modem.stop()
+            if stuck:
+                continue
             backoff = 5 if time.monotonic() - started > 120 else min(backoff * 2, 300)
             await asyncio.sleep(backoff)
 
@@ -70,29 +89,66 @@ class FaxService:
             allowed_peers=cfg.sip_allowed_peers, t38=cfg.fax_t38, local_id=cfg.fax_id, home=home,
         )
 
-    async def _serve(self, modem: FaxModem) -> None:
-        line = asyncio.create_task(modem.line())
-        job = asyncio.create_task(self._jobs.get())
+    def _hang_up(self, call: Call) -> None:
+        call.result = "hung up by command"
+        if self._active and self._active[0] is call:
+            self._active[1].cancel()
+            return
+        self._queue = [job for job in self._queue if job.call is not call]
+        self._log.end(call)
+
+    async def _run_call(self, call: Call, work: Coroutine) -> bool:
+        """Runs one fax in a task of its own, so that a command can cancel it.
+
+        Returns False if a command did. Other errors pass through.
+        """
+        task = asyncio.create_task(work)
+        self._active = (call, task)
         try:
-            while True:
-                await asyncio.wait({line, job}, return_when=asyncio.FIRST_COMPLETED)
-                if line.done():  # a call that comes in goes first
-                    if line.result() == "RING":
-                        fax = await modem.receive()
-                        if fax:
-                            await self._deliver(fax)
-                    line = asyncio.create_task(modem.line())
-                elif job.done():
-                    line.cancel()
-                    number, attachments = job.result()
-                    job = asyncio.create_task(self._jobs.get())
-                    await self._transmit(modem, number, attachments)
-                    line = asyncio.create_task(modem.line())
+            await asyncio.wait({task})
         finally:
-            line.cancel()
-            if job.done() and not job.cancelled():
-                self._jobs.put_nowait(job.result())  # not lost when the modem restarts
-            job.cancel()
+            self._active = None
+            if not task.done():  # the bridge is shutting down
+                task.cancel()
+                await asyncio.wait({task}, timeout=3)
+                if task.done() and not task.cancelled():
+                    task.exception()  # does not matter any more
+        if task.cancelled():
+            return False
+        task.result()
+        return True
+
+    async def _serve(self, modem: FaxModem) -> None:
+        while True:
+            line = asyncio.create_task(modem.line())
+            wake = asyncio.create_task(self._wake.wait())
+            try:
+                await asyncio.wait({line, wake}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                line.cancel()
+                wake.cancel()
+            if line.done() and not line.cancelled():  # a call that comes in goes first
+                if line.result() == "RING":
+                    await self._receive(modem)
+            elif self._queue:
+                await self._transmit(modem, self._queue.pop(0))
+            else:
+                self._wake.clear()
+
+    async def _receive(self, modem: FaxModem) -> None:
+        fax = ReceivedFax(await modem.read_caller())
+        call = self._log.start("fax", fax.caller, False, lambda: self._hang_up(call))
+        try:
+            await self._run_call(call, modem.receive(fax, call.answer))
+        except ModemError:
+            call.result = call.result or "the fax modem stopped"
+            raise
+        finally:
+            # The pages so far are confirmed to the sender, so they are posted in any case.
+            pages = f"{len(fax.pages)} page{'' if len(fax.pages) == 1 else 's'}"
+            self._log.end(call, pages if fax.complete else f"cut off after {pages}")
+            if fax.pages:
+                await self._deliver(fax)
 
     async def _deliver(self, fax: ReceivedFax) -> None:
         images, unreadable = [], 0
@@ -113,20 +169,32 @@ class FaxService:
             self._post(text if start == 0 else f"Fax from: {printable(fax.caller)} (continued)",
                        images[start:start + FILES_PER_MESSAGE])
 
-    async def _transmit(self, modem: FaxModem, number: str, attachments: list[dict]) -> None:
-        shown = printable(number)
+    async def _transmit(self, modem: FaxModem, job: Job) -> None:
+        call, shown = job.call, printable(job.call.number)
+        call.state = "dialing"
+
+        async def work() -> None:
+            pages = await self._fetch(job.attachments)
+            await modem.send(call.number, pages, call.answer)
+
+        count = len(job.attachments)
+        pages = f"{count} page{'' if count == 1 else 's'}"
         try:
-            pages = await self._fetch(attachments)
-            await modem.send(number, pages)
+            if await self._run_call(call, work()):
+                log.info("Sent a fax to %s with %s", call.number, pages)
+                self._log.end(call, f"delivered, {pages}")
+                self._post(f"Fax to {shown} was delivered.")
         except (FaxError, FaxImageError) as exc:
-            log.warning("Fax to %s failed: %s", number, exc)
+            log.warning("Fax to %s failed: %s", call.number, exc)
+            self._log.end(call, str(exc))
             self._post(f"Fax to {shown} failed: {exc}.")
         except ModemError:
-            self._post(f"Fax to {shown} failed: the fax modem stopped.")
+            if not call.result:  # not hung up by a command
+                self._post(f"Fax to {shown} failed: the fax modem stopped.")
+            self._log.end(call, "the fax modem stopped")
             raise
-        else:
-            log.info("Sent a fax to %s with %d pages", number, len(pages))
-            self._post(f"Fax to {shown} was delivered.")
+        finally:
+            self._log.end(call, "the bridge stopped")
 
     async def _fetch(self, attachments: list[dict]) -> list[bytes]:
         """Downloads the attachments and turns them into fax pages."""

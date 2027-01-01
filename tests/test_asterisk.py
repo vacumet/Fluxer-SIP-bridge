@@ -5,6 +5,7 @@ Asterisk plays the caller (a tone) and records what it hears.
 import asyncio
 import glob
 import os
+import re
 import signal
 import subprocess
 import wave
@@ -117,7 +118,10 @@ def test_dial_from_chat():
         pcm, rate = heard("dialed")
         assert level(pcm, rate, 440) > 1000
         await until(lambda: room.closed)
-        assert fake.texts == ["Calling: 0701234567"]
+        assert fake.texts == ["Calling: 0701234567", "Hanging up: #1 (0701234567)"]
+        await fake.say("!history")
+        await until(lambda: len(fake.posts) == 3)
+        assert re.search(r"#1 · voice · to 0701234567 · <t:\d+:f> · 0:0\d · hung up by command", fake.texts[2])
     scenario(go)
 
 

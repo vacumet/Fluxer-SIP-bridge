@@ -34,12 +34,14 @@ RUN cmake -B build -DCMAKE_BUILD_TYPE=Release -DDMODEM_TESTS=OFF \
 FROM python:3.13-slim-bookworm
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates libopus0 libssl3 libuuid1 libstdc++6 \
- && rm -rf /var/lib/apt/lists/* && useradd --system bridge
+ && rm -rf /var/lib/apt/lists/* && useradd --system bridge \
+ && install -d -o bridge /data
 COPY --from=build /opt/pjsip/lib /opt/pjsip/lib
 COPY --from=build /opt/venv /opt/venv
 COPY --from=modem /src/build/dmodemd/dmodemd /usr/local/bin/dmodemd
 COPY --from=modem /src/COPYING /usr/local/share/doc/dmodemd/COPYING
-ENV PATH=/opt/venv/bin:$PATH LD_LIBRARY_PATH=/opt/pjsip/lib PYTHONUNBUFFERED=1
+ENV PATH=/opt/venv/bin:$PATH LD_LIBRARY_PATH=/opt/pjsip/lib PYTHONUNBUFFERED=1 \
+    HISTORY_FILE=/data/history.json
 WORKDIR /app
 COPY bridge bridge
 USER bridge

@@ -4,6 +4,7 @@ import pytest
 
 from bridge.app import Bridge
 from bridge.numbers import parse_number, printable
+from bridge.calls import CallLog
 from bridge.chat import Chat
 from bridge.config import Config
 from bridge.voice import VoiceError
@@ -45,7 +46,7 @@ def setup(**extra):
         fluxer_url="", gateway_url="x", bot_token="t", guild_id="10", channel_id="20",
         sip_server="s", sip_server_port=5060, sip_user="u", sip_password="p", leave_delay=0, **extra)
     sip, voice, notes = Sip(), Voice(), Notes()
-    return Bridge(cfg, sip, voice, notes), sip, voice, notes
+    return Bridge(cfg, sip, voice, notes, CallLog()), sip, voice, notes
 
 
 def message(text, channel="20", roles=(), **author):
@@ -118,6 +119,77 @@ def test_fax_command():
     asyncio.run(go())
 
 
+def test_calls_hangup_and_history():
+    async def go():
+        bridge, sip, _, notes = setup()
+
+        def say(text, **extra):
+            bridge.on_message(message(text, **extra))
+            return notes[-1]
+
+        assert say("!calls") == "There are no calls."
+        assert say("!history") == "There are no earlier calls."
+        sip.keys = 50  # the IDs in the chat are not the keys of the SIP side
+        bridge._on_call(40, "0701234567")
+        say("!call 2")
+        say("!call +46 8 123")
+        await asyncio.sleep(0.05)
+        bridge._on_answered(40)
+        assert say("!calls") == (
+            "**Current calls**\n#1 · voice · from 0701234567 · 0:00\n"
+            "#2 · voice · to 2 · ringing\n#3 · voice · to +468123 · ringing")
+
+        hangups = lambda: [entry for entry in sip.log if entry[0] == "hangup"]
+        assert say("!hangup 070-123 45 67") == "Hanging up: #1 (0701234567)"
+        assert hangups() == [("hangup", 40)]
+        assert say("!hangup #3") == "Hanging up: #3 (+468123)"
+        assert hangups()[-1] == ("hangup", 52)
+        say("!hangup 2")  # both a number and an ID
+        assert hangups()[-1] == ("hangup", 51)
+        assert say("!hangup #9") == "There is no such call."
+        assert say("!hangup abc") == "There is no such call."
+
+        bridge._on_ended(40, 200, "Normal")
+        bridge._on_ended(51, 486, "Busy Here")
+        bridge._on_ended(52, 486, "Busy Here")
+        lines = say("!history").split("\n")
+        assert lines[1].startswith("#3 · voice · to +468123 · <t:")
+        assert lines[1].endswith(":f> · not answered · hung up by command")
+        assert lines[3].endswith(":f> · 0:00 · hung up by command")
+        assert len(say("!history 1").split("\n")) == 2
+        assert "Usage" in say("!history x") and "Usage" in say("!history 0")
+        assert say("!calls") == "There are no calls."
+    asyncio.run(go())
+
+
+def test_help_and_channels():
+    async def go():
+        bridge, sip, _, notes = setup(fax_sip_user="f", fax_channel_id="30", dial_roles=["7"])
+        bridge._fax = object()
+        hung = []
+        fax = bridge._log.start("fax", "08123", True, lambda: hung.append("fax"))
+        bridge._on_call(1, "070")
+        bridge.on_message(message("!help"))
+        assert "!call <" in notes[-1] and "!fax" not in notes[-1] and "role" in notes[-1]
+        bridge.on_message(message("!help", channel="30"))
+        assert "!fax <" in notes[-1] and "!call <" not in notes[-1]
+        # The voice channel does not show faxes when they have a channel of their own.
+        bridge.on_message(message("!calls"))
+        assert "08123" not in notes[-1] and "070" in notes[-1]
+        bridge.on_message(message("!calls", channel="30"))
+        assert "08123" in notes[-1] and "070" in notes[-1]
+        bridge.on_message(message("!hangup #1", roles=["7"]))
+        assert notes[-1] == "There is no such call." and not hung
+        bridge.on_message(message("!hangup #1", channel="30"))
+        assert "role" in notes[-1] and not hung
+        bridge.on_message(message("!hangup 08123", channel="30", roles=["7"]))
+        assert hung == ["fax"]
+        bridge._log.end(fax)
+        bridge.on_message(message("!history"))
+        assert notes[-1] == "There are no earlier calls."
+    asyncio.run(go())
+
+
 def test_line_limit_and_join_error():
     async def go():
         bridge, sip, voice, notes = setup(max_calls=1)
@@ -138,7 +210,7 @@ def test_hangup_during_join_leaves_the_channel():
         bridge.on_message(message("!call 100"))
         await asyncio.sleep(0.01)
         bridge.on_message(message("!hangup"))
-        assert not bridge._calls and notes[-1].endswith("cancelled")
+        assert not bridge._calls and notes[-1] == "Hanging up: #1 (100)"
         await asyncio.sleep(0.1)
         assert not any(entry[0] == "dial" for entry in sip.log)
     asyncio.run(go())

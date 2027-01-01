@@ -9,8 +9,10 @@ import asyncio
 import logging
 import os
 import re
+import termios
 import tty
 from dataclasses import dataclass, field
+from typing import Callable
 
 log = logging.getLogger("fax")
 
@@ -28,11 +30,16 @@ SETUP = (
 CALL_TIMEOUT = 150      # dialing, answer and the first handshake
 PAGE_TIMEOUT = 600      # a dense page at the lowest speed
 MAX_PAGES = 100
+ABORT_ATTEMPTS = 2
 DEAD_LINE = ("NO CARRIER", "ERROR", "BUSY", "NO ANSWER", "NO DIALTONE", "NO DIAL TONE")
 
 
 class ModemError(Exception):
     """The modem itself does not work and has to be started again."""
+
+
+class ModemStuck(ModemError):
+    """The modem works, but only a new start ends its call."""
 
 
 class FaxError(Exception):
@@ -41,7 +48,7 @@ class FaxError(Exception):
 
 @dataclass
 class ReceivedFax:
-    caller: str
+    caller: str = "unknown"
     sender_id: str = ""
     pages: list[tuple[bytes, bool]] = field(default_factory=list)  # data, fine resolution
     complete: bool = False
@@ -255,15 +262,57 @@ class FaxModem:
             }.get(result, "no connection"))
 
     async def _hang_up(self) -> None:
-        """Back to the command state, whatever the call was doing."""
+        """Ends a call that is in the command state."""
         await self._results("ATH", 30)
+        self._forget()
+
+    async def _abort(self) -> None:
+        """Ends the call whatever it is doing, also in the middle of a page.
+
+        This is the DTR signal of a serial line: speed 0. dmodemd looks at the speed when a
+        character comes, so one is sent. It discards that character.
+        """
+        try:
+            settings = termios.tcgetattr(self._fd)
+            speed = settings[4:6]
+            settings[4] = settings[5] = termios.B0
+            termios.tcsetattr(self._fd, termios.TCSANOW, settings)
+            try:
+                os.write(self._fd, b"\r")
+                await asyncio.sleep(0.3)
+            except BlockingIOError:
+                pass  # characters are waiting already
+            finally:
+                settings[4:6] = speed
+                termios.tcsetattr(self._fd, termios.TCSANOW, settings)
+        except (OSError, termios.error) as exc:
+            raise ModemError(str(exc)) from exc
+        # dmodemd can lose the hangup if it comes just as the modem changes state early in a
+        # call. The call then goes on and the modem ignores all characters.
+        for _ in range(ABORT_ATTEMPTS):
+            await asyncio.sleep(0.3)
+            self._forget()
+            try:
+                if (await self._results("AT", 1))[0] == "OK":
+                    return
+            except ModemError:
+                if self._closed:
+                    raise
+        raise ModemStuck("the modem did not hang up, so it is started again")
+
+    def _forget(self) -> None:
         # Results that were on their way belong to the finished call, except a new ring.
         if b"RING" not in self._buffer:
             self._buffer.clear()
 
-    async def send(self, number: str, pages: list[bytes]) -> None:
+    async def send(
+        self, number: str, pages: list[bytes], on_connect: Callable[[], None] = lambda: None
+    ) -> None:
+        """Sends a fax. Cancelling the task hangs up."""
+        cancelled = False
         try:
             self._check(*await self._results(f"ATDT{number}", CALL_TIMEOUT))
+            on_connect()
             for index, page in enumerate(pages):
                 result, reports = await self._results("AT+FDT", CALL_TIMEOUT)
                 self._check(result, reports)
@@ -284,28 +333,35 @@ class FaxModem:
                 self._check(result, reports)
                 if re.match(r"\+FPS:\s*[24]", status):
                     raise FaxError(f"page {index + 1} did not arrive in readable condition")
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
-            await self._hang_up()
+            await (self._abort() if cancelled else self._hang_up())
 
-    async def receive(self) -> ReceivedFax | None:
-        """Answers after the first RING. Returns None if there was no page."""
-        fax = ReceivedFax("unknown")
+    async def read_caller(self) -> str:
+        """The number that follows the first RING."""
         try:
             async with asyncio.timeout(3):
                 while True:
                     line = await self.line()
                     if line.startswith("NMBR"):
                         number = line.partition("=")[2].strip()
-                        fax.caller = {"P": "anonymous", "O": "unknown", "": "unknown"}.get(number, number)
-                        break
+                        return {"P": "anonymous", "O": "unknown", "": "unknown"}.get(number, number)
         except TimeoutError:
-            pass
+            return "unknown"
+
+    async def receive(self, fax: ReceivedFax, on_connect: Callable[[], None] = lambda: None) -> None:
+        """Answers a call and adds the pages to fax as they come. Cancelling the task hangs up."""
+        cancelled = False
         log.info("Fax call from %s", fax.caller)
         fine = True
         try:
             command, timeout = "ATA", CALL_TIMEOUT
             while len(fax.pages) < MAX_PAGES:
                 result, reports = await self._results(command, timeout)
+                if command == "ATA" and result == "OK":
+                    on_connect()
                 for report in reports:
                     name, _, value = report.partition(":")
                     if name == "+FTI":
@@ -314,7 +370,7 @@ class FaxModem:
                         fine = value.strip().split(",")[0] not in ("", "0")
                     elif name == "+FHS" and int(value.strip() or "0", 16) == 0:
                         fax.complete = bool(fax.pages)
-                        return fax if fax.pages else None
+                        return
                 self._check(result, reports)
                 if result == "CONNECT":
                     await self._write(DC2)
@@ -332,6 +388,8 @@ class FaxModem:
             if not fax.complete:
                 log.warning("Fax from %s stopped after %d pages: %s",
                             fax.caller, len(fax.pages), exc or "timeout")
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
-            await self._hang_up()
-        return fax if fax.pages else None
+            await (self._abort() if cancelled else self._hang_up())

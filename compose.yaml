@@ -5,3 +5,8 @@ services:
     # SIP and RTP work best without Docker's address translation.
     network_mode: host
     restart: unless-stopped
+    volumes:
+      - data:/data  # the call history
+
+volumes:
+  data:

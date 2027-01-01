@@ -62,6 +62,8 @@ class Config:
     fax_id: str = ""
     fax_t38: bool = True
     fax_modem: str = "dmodemd"
+    history_file: str = ""
+    history_size: int = 200
     log_level: str = "INFO"
     sip_log_level: int = 1
 
@@ -82,6 +84,9 @@ class Config:
         prefix = _opt("COMMAND_PREFIX", "!")
         if re.search(r"\s", prefix):
             raise ConfigError("COMMAND_PREFIX must not contain spaces")
+        history_size = _int("HISTORY_SIZE", 200)
+        if history_size < 0:
+            raise ConfigError("HISTORY_SIZE must not be negative")
         channel = _req("FLUXER_CHANNEL_ID")
         fax_user, fax_id = _opt("FAX_SIP_USER"), _opt("FAX_ID")
         if ":" in fax_user:
@@ -120,6 +125,8 @@ class Config:
             fax_id=fax_id,
             fax_t38=fax_t38 == "yes",
             fax_modem=_opt("FAX_MODEM", "dmodemd"),
+            history_file=_opt("HISTORY_FILE"),
+            history_size=history_size,
             log_level=_opt("LOG_LEVEL", "INFO").upper(),
             sip_log_level=_int("SIP_LOG_LEVEL", 1),
         )

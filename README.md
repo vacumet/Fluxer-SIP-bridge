@@ -88,11 +88,31 @@ been entered.
 | Command | What it does |
 | --- | --- |
 | `!call 0701234567` | Joins the voice channel and calls the number. Spaces, hyphens, dots, slashes and parentheses are removed |
-| `!hangup 0701234567` | Hangs up the call with that number, incoming or outgoing |
-| `!hangup` | Hangs up every call |
+| `!fax 0812345678` | Sends the attached images as a fax, see [Fax](#fax) |
+| `!calls` | Lists the current voice and fax calls with their ID, number and duration |
+| `!hangup 0701234567` | Ends the call to or from that number |
+| `!hangup #12` | Ends the call with that ID. The `#` can be left out, but a call with the number 12 then goes first |
+| `!hangup` | Ends every call, and removes faxes that wait to be sent |
+| `!history` | Shows the ten latest calls with time, duration and result. `!history 25` shows more, 25 at most |
+| `!help` | Shows the commands |
 
 If nobody answers within `DIAL_TIMEOUT` seconds the bot gives up. If a call cannot be
 connected, it writes why.
+
+`!calls` looks like this. The duration counts from the answer, and a call that is not answered
+yet shows its state instead:
+
+    Current calls
+    #12 · voice · from 0701234567 · 3:25
+    #13 · fax · to 0812345678 · waiting
+
+Everyone who can read the chat can use `!calls`, `!history` and `!help`. The other commands
+follow `DIAL_ROLES`.
+
+The history holds the latest 200 calls, with their numbers, in the Docker volume `data`, so it
+survives restarts and updates. Change the amount with `HISTORY_SIZE`, where 0 turns it off. To
+erase it, run `docker compose down -v` and start again. Calls that are refused because of
+`ALLOWED_CALLERS` or `MAX_CALLS` are not listed.
 
 ### Allowing outgoing calls
 
@@ -132,7 +152,10 @@ Good to know:
 - The line handles one fax at a time. Outgoing faxes wait in a queue, which is lost if the
   bridge restarts.
 - Faxes are often private. Set `FAX_CHANNEL_ID` to post them in a channel that fewer people
-  can read. The bot needs its permissions there, and `!fax` then works only there.
+  can read. The bot needs its permissions there, and `!fax` then works only there. Faxes then
+  show in `!calls` and `!history` only in that channel, and can be hung up only there.
+- `!hangup` also works in the middle of a fax. Pages that have already arrived are still posted,
+  because the sender has been told that they were delivered.
 - T.38 makes fax over IP much more reliable. It needs support in your trunk and
   `t38_udptl=yes` on its endpoint in Asterisk. Without it, faxes go as G.711 audio, which
   tends to work for short faxes and a good connection. If T.38 causes trouble, set

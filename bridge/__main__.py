@@ -6,6 +6,7 @@ import sys
 
 from .app import Bridge
 from .audio import Mixer, Uplink
+from .calls import CallLog
 from .chat import Chat
 from .config import Config, ConfigError
 from .fax import FaxService
@@ -34,8 +35,9 @@ async def run(cfg: Config, room_class: type = LiveKitRoom) -> None:
         on_lost=lambda reason: bridge.voice_lost(reason),
     )
     chat = Chat(cfg.bot_token, cfg.channel_id, instance_url=cfg.fluxer_url, api_url=cfg.api_url)
-    fax = FaxService(cfg, chat) if cfg.fax_sip_user else None
-    bridge = Bridge(cfg, sip, voice, chat, fax)
+    calls = CallLog(cfg.history_file, cfg.history_size)
+    fax = FaxService(cfg, chat, calls) if cfg.fax_sip_user else None
+    bridge = Bridge(cfg, sip, voice, chat, calls, fax)
     gateway.on_message = bridge.on_message
 
     gateway_task = asyncio.create_task(gateway.run())
