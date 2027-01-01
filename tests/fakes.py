@@ -18,7 +18,7 @@ class FakeGateway:
         self.error = None
         self.connections = 0
         self.seq = 0
-        self.posts, self.http_errors = [], []
+        self.posts, self.files, self.http_errors, self.attachments = [], [], [], {}
 
     async def start_api(self):
         """The part of the HTTP API that the bridge uses. Returns the instance URL."""
@@ -32,26 +32,41 @@ class FakeGateway:
             if self.http_errors:
                 status = self.http_errors.pop(0)
                 return web.json_response({}, status=status, headers={"Retry-After": "1"})
-            self.posts.append((request.match_info["channel"], await request.json()))
+            if request.content_type == "multipart/form-data":
+                form = await request.post()
+                body = json.loads(form["payload_json"])
+                names = [a["filename"] for a in body["attachments"]]
+                fields = [form[f"files[{a['id']}]"] for a in body["attachments"]]
+                assert names == [f.filename for f in fields]
+                self.files.append([f.file.read() for f in fields])
+            else:
+                body = await request.json()
+            self.posts.append((request.match_info["channel"], body))
             return web.json_response({"id": "1"})
 
-        app = web.Application()
+        async def attachment(request):
+            return web.Response(body=self.attachments[request.match_info["name"]])
+
+        app = web.Application(client_max_size=50 * 1024 * 1024)
+        app.router.add_get("/files/{name}", attachment)
         app.router.add_get("/.well-known/fluxer", discovery)
         app.router.add_post("/api/v1/channels/{channel}/messages", create_message)
         self.runner = web.AppRunner(app)
         await self.runner.setup()
         site = web.TCPSite(self.runner, "127.0.0.1", 0)
         await site.start()
-        return f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
+        self.http = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
+        return self.http
 
     @property
     def texts(self):
         return [body["content"] for _, body in self.posts]
 
-    async def say(self, text, channel="20", bot=False, roles=()):
+    async def say(self, text, channel="20", bot=False, roles=(), files=()):
         await self.dispatch("MESSAGE_CREATE", {
             "channel_id": channel, "guild_id": "10", "content": text,
-            "author": {"id": "5", "bot": bot}, "member": {"roles": list(roles)}})
+            "author": {"id": "5", "bot": bot}, "member": {"roles": list(roles)},
+            "attachments": [{"filename": n, "url": f"{self.http}/files/{n}"} for n in files]})
 
     async def start(self):
         self.server = await serve(self._client, "127.0.0.1", 0)

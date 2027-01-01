@@ -3,11 +3,13 @@
 import asyncio
 import hmac
 import logging
-import re
 from dataclasses import dataclass, field
+from typing import Callable
 
 from .chat import Chat
 from .config import Config
+from .fax import FaxService
+from .numbers import parse_number, printable
 from .sip import SipClient
 from .voice import VoiceError, VoiceSession
 
@@ -15,21 +17,6 @@ log = logging.getLogger("bridge")
 
 PIN_TIMEOUT = 20
 PIN_ATTEMPTS = 3
-
-# Digits and * only, so that a chat message can never become some other SIP address.
-NUMBER = re.compile(r"\+?[0-9*]{1,20}", re.ASCII)
-
-
-def parse_number(text: str) -> str | None:
-    """Returns the number without common separators, or None if it is not a number."""
-    number = re.sub(r"[\s()/.-]", "", text)
-    return number if NUMBER.fullmatch(number) else None
-
-
-def printable(text: str) -> str:
-    """Keeps text from the telephone side from being read as formatting, links or mentions."""
-    text = re.sub(r"[^\w +#*.-]", "", text)[:64].strip()
-    return re.sub(r"([*_])", r"\\\1", text) or "unknown"
 
 
 @dataclass
@@ -43,11 +30,15 @@ class CallState:
 
 
 class Bridge:
-    def __init__(self, cfg: Config, sip: SipClient, voice: VoiceSession, chat: Chat) -> None:
+    def __init__(
+        self, cfg: Config, sip: SipClient, voice: VoiceSession, chat: Chat,
+        fax: FaxService | None = None,
+    ) -> None:
         self._cfg = cfg
         self._sip = sip
         self._voice = voice
         self._chat = chat
+        self._fax = fax
         self._calls: dict[int, CallState] = {}
         self._leaving: asyncio.Task | None = None
         sip.on_call = self._on_call
@@ -66,21 +57,27 @@ class Bridge:
         author = message.get("author") or {}
         text = message.get("content") or ""
         prefix = self._cfg.command_prefix
+        channel = str(message.get("channel_id"))
         if (
-            str(message.get("channel_id")) != self._cfg.channel_id
+            channel not in (self._cfg.channel_id, self._cfg.fax_channel_id)
             or author.get("bot")
             or message.get("webhook_id")
             or not text.startswith(prefix)
         ):
             return
         command, _, argument = text[len(prefix):].strip().partition(" ")
-        action = {"call": self._command_call, "hangup": self._command_hangup}.get(command.lower())
+        actions: dict[str, Callable[[str], None]] = {}
+        if channel == self._cfg.channel_id:
+            actions = {"call": self._command_call, "hangup": self._command_hangup}
+        if self._fax is not None and channel == self._cfg.fax_channel_id:
+            actions["fax"] = lambda text: self._command_fax(text, message)
+        action = actions.get(command.lower())
         if not action:
             return
         roles = (message.get("member") or {}).get("roles") or []
         if self._cfg.dial_roles and not set(self._cfg.dial_roles) & {str(r) for r in roles}:
             log.warning("User %s may not use %s%s", author.get("id"), prefix, command)
-            self._chat.post("You do not have a role that may make calls.")
+            self._chat.post("You do not have a role that may make calls.", channel=channel)
             return
         log.info("User %s: %s%s %r", author.get("id"), prefix, command, argument[:64])
         action(argument.strip())
@@ -104,6 +101,17 @@ class Bridge:
             self._chat.post("There is no such call." if argument else "There are no calls.")
         for key in keys:
             self._hangup(key)
+
+    def _command_fax(self, argument: str, message: dict) -> None:
+        assert self._fax is not None
+        number, attachments = parse_number(argument), message.get("attachments") or []
+        if number and attachments:
+            self._fax.send(number, attachments)
+        else:
+            self._chat.post(
+                f"Usage: `{self._cfg.command_prefix}fax <number>` with the pages attached as images",
+                channel=self._cfg.fax_channel_id,
+            )
 
     async def _dial(self, key: int, state: CallState) -> None:
         self._chat.post(f"Calling: {printable(state.number)}")

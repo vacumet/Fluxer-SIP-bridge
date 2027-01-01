@@ -2,7 +2,8 @@ import asyncio
 
 import pytest
 
-from bridge.app import Bridge, parse_number, printable
+from bridge.app import Bridge
+from bridge.numbers import parse_number, printable
 from bridge.chat import Chat
 from bridge.config import Config
 from bridge.voice import VoiceError
@@ -35,7 +36,8 @@ class Voice:
 
 
 class Notes(list):
-    post = list.append
+    def post(self, text, files=(), channel=""):
+        self.append(text)
 
 
 def setup(**extra):
@@ -91,6 +93,28 @@ def test_roles_and_prefix():
         bridge.on_message(message("?CALL 100", roles=["8", "7"]))
         await asyncio.sleep(0.05)
         assert ("dial", 1, "100") in sip.log
+    asyncio.run(go())
+
+
+def test_fax_command():
+    class Fax(list):
+        def send(self, number, attachments):
+            self.append((number, attachments))
+
+    async def go():
+        bridge, sip, _, notes = setup(fax_sip_user="f", fax_channel_id="30")
+        bridge._fax = fax = Fax()
+        files = [{"url": "http://x/1.png"}]
+        bridge.on_message({**message("!fax 08-123 456", channel="30"), "attachments": files})
+        assert fax == [("08123456", files)] and not notes
+        bridge.on_message(message("!fax 08123456", channel="30"))
+        bridge.on_message({**message("!fax", channel="30"), "attachments": files})
+        assert len(fax) == 1 and len(notes) == 2 and "Usage" in notes[0]
+        # Each command works in its own channel only.
+        bridge.on_message({**message("!fax 08123456"), "attachments": files})
+        bridge.on_message(message("!call 100", channel="30"))
+        await asyncio.sleep(0.05)
+        assert len(fax) == 1 and not sip.log
     asyncio.run(go())
 
 

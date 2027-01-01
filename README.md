@@ -6,13 +6,15 @@ last call ends. Several people can call at once, and they hear both the channel 
 other.
 
 The bot announces incoming calls in the text chat of the voice channel, and people in the
-chat can make it call a number.
+chat can make it call a number. It can also receive faxes as images and send images as faxes.
 
 ## Status
 
 Incoming calls work against a real Fluxer instance. The automated tests run the telephony
 side against Asterisk 20 (incoming and outgoing calls, two-way audio, several callers, PIN)
-and the Fluxer side against a fake gateway and HTTP API.
+and the Fluxer side against a fake gateway and HTTP API. Fax is tested in both directions
+against the fax machine in Asterisk, over T.38 and over plain audio, but not yet through a
+telephone operator.
 
 ## Installation
 
@@ -53,15 +55,16 @@ in it, or Administrator.
    | `CONNECT` | Joining the voice channel |
    | `SPEAK` | Sending the callers' audio |
    | `SEND_MESSAGES` | Writing in the chat |
+   | `ATTACH_FILES` | Posting received faxes |
 
 4. Copy the **Authorize URL** and open it in your browser. It looks like this, where
-   3148800 is the four permissions above:
+   3181568 is the five permissions above:
 
-       https://chat.example.com/oauth2/authorize?client_id=APPLICATION_ID&scope=bot&permissions=3148800
+       https://chat.example.com/oauth2/authorize?client_id=APPLICATION_ID&scope=bot&permissions=3181568
 
 5. Pick your community and approve. The bot now shows up in the member list.
 6. If the voice channel is private or has its own permissions, give the bot's role the same
-   four permissions in that channel.
+   permissions in that channel.
 7. Turn on **Developer mode** in your user settings (search for it there). Then right-click
    the community and choose **Copy community ID** for `FLUXER_GUILD_ID`, and right-click the
    voice channel and choose **Copy channel ID** for `FLUXER_CHANNEL_ID`.
@@ -102,15 +105,52 @@ commands. Set `DIAL_ROLES` to the IDs of the roles that may (right-click a role 
 community settings and choose **Copy role ID**), and keep the patterns in `from-fluxer`
 narrow so that premium and foreign numbers are out of reach.
 
+## Fax
+
+Fax uses a second extension in Asterisk, next to the one for voice. The bridge starts
+[D-Modem](https://github.com/D-Modem/D-Modem), a software modem that is included in the
+Docker image, and the modem registers that extension itself.
+
+1. Add the `fluxerfax` sections of `asterisk/pjsip_fluxer.conf` and the 801 lines of
+   `asterisk/extensions_fluxer.conf` to Asterisk, and reload.
+2. Point the fax number of your trunk at `PJSIP/fluxerfax`. A number of its own is best,
+   because the fax line answers every call as a fax machine.
+3. Set `FAX_SIP_USER`, `FAX_SIP_PASSWORD` and `FAX_ID` in `.env` and restart the bridge.
+   The log should show "Fax line registered with Asterisk".
+4. Give the bot `ATTACH_FILES` in the channel.
+
+A received fax is posted as `Fax from: 0812345678` with one image per page.
+
+To send one, write `!fax 0812345678` and attach up to ten images to the same message. Each
+image becomes one A4 page, in the order they are attached. The bot writes whether the fax was
+delivered. The number has to be allowed in the `from-fluxer` context, and `DIAL_ROLES` applies
+to `!fax` too.
+
+Good to know:
+
+- Fax is black and white at about 200 dpi. Text comes out well, photos are coarse.
+- The line handles one fax at a time. Outgoing faxes wait in a queue, which is lost if the
+  bridge restarts.
+- Faxes are often private. Set `FAX_CHANNEL_ID` to post them in a channel that fewer people
+  can read. The bot needs its permissions there, and `!fax` then works only there.
+- T.38 makes fax over IP much more reliable. It needs support in your trunk and
+  `t38_udptl=yes` on its endpoint in Asterisk. Without it, faxes go as G.711 audio, which
+  tends to work for short faxes and a good connection. If T.38 causes trouble, set
+  `FAX_T38=no`.
+- The fax line uses UDP or TCP for SIP, even when `SIP_TRANSPORT` is `tls`. It then expects
+  Asterisk on port 5060.
+
 ## Network
 
 | Traffic | Port |
 | --- | --- |
 | SIP from Asterisk to the bridge | UDP 5062 |
 | Audio from Asterisk to the bridge | UDP 21000 and up, two ports per call |
+| SIP from Asterisk to the fax line | UDP and TCP 5064 |
+| Fax audio and T.38 from Asterisk to the fax line | A random UDP port for each call, in the range the system uses for outgoing connections (32768-60999 on most Linux systems) |
 | From the bridge to Fluxer | The gateway and LiveKit, on the same addresses and ports as the clients use |
 
-Do not open 5062 to the internet. The bridge rejects calls from addresses other than
+Do not open 5062 or 5064 to the internet. The bridge rejects calls from addresses other than
 Asterisk and those in `SIP_ALLOWED_PEERS`.
 
 ## PIN
@@ -128,6 +168,9 @@ join the channel until the code is correct.
 | `VOICE_PERMISSION_DENIED` | The bot lacks VIEW_CHANNEL or CONNECT |
 | `Could not write in the chat: 403` | The bot lacks SEND_MESSAGES in the voice channel |
 | `No connection to ...: Not Found` in the chat | The number is missing from the `from-fluxer` context |
+| `Fax line: ... registration with ...: 401` | Wrong `FAX_SIP_USER` or `FAX_SIP_PASSWORD` |
+| `Could not write in the chat: 403` for a fax only | The bot lacks ATTACH_FILES in the fax channel |
+| Faxes break off half way | Packet loss or no T.38. Check that the trunk uses G.711 and try `FAX_T38=no` |
 | `Fluxer did not answer` | Wrong ID, or the bot is not in the community |
 | `the new Fluxer voice server` | The channel uses `fluxer_voice`, which refuses bots. Turn it off for the community |
 | The bot is in the channel but everything is silent | The LiveKit UDP ports cannot be reached, or the bot lacks SPEAK |
@@ -138,9 +181,15 @@ join the channel until the code is correct.
 
 `python -m pytest tests` runs everything except the Asterisk tests. Those need a local
 Asterisk on 127.0.0.1:5060 with the files in `asterisk/` (password `secret`) and
-`tests/asterisk_test_extensions.conf`, and are enabled with `RUN_ASTERISK=1`.
+`tests/asterisk_test_extensions.conf`, and are enabled with `RUN_ASTERISK=1`. The fax tests
+also need the password `secret2` for `fluxerfax` and the path of `dmodemd` in `FAX_MODEM`. See
+the Dockerfile for how to build it.
 
 ## License
 
 GNU General Public License version 2 or later (GPL-2.0-or-later), the same as PJSIP, which
 the bridge builds on. The full text is in [LICENSE](LICENSE).
+
+The Docker image also contains D-Modem's `dmodemd`, which is a separate program under the GNU
+Affero General Public License version 3. It is built from unmodified source, and the
+Dockerfile names the exact version.

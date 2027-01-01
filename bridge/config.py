@@ -55,6 +55,13 @@ class Config:
     command_prefix: str = "!"
     dial_roles: list[str] = field(default_factory=list)
     dial_timeout: int = 60
+    fax_sip_user: str = ""
+    fax_sip_password: str = field(default="", repr=False)
+    fax_sip_port: int = 5064
+    fax_channel_id: str = ""
+    fax_id: str = ""
+    fax_t38: bool = True
+    fax_modem: str = "dmodemd"
     log_level: str = "INFO"
     sip_log_level: int = 1
 
@@ -75,12 +82,21 @@ class Config:
         prefix = _opt("COMMAND_PREFIX", "!")
         if re.search(r"\s", prefix):
             raise ConfigError("COMMAND_PREFIX must not contain spaces")
+        channel = _req("FLUXER_CHANNEL_ID")
+        fax_user, fax_id = _opt("FAX_SIP_USER"), _opt("FAX_ID")
+        if ":" in fax_user:
+            raise ConfigError("FAX_SIP_USER must not contain a colon")
+        if not re.fullmatch(r'[ !#-~]{0,20}', fax_id):
+            raise ConfigError("FAX_ID must be at most 20 plain characters, such as +46101234567")
+        fax_t38 = _opt("FAX_T38", "yes").lower()
+        if fax_t38 not in ("yes", "no"):
+            raise ConfigError("FAX_T38 must be yes or no")
         return cls(
             fluxer_url=url,
             gateway_url=gateway,
             bot_token=_req("FLUXER_BOT_TOKEN"),
             guild_id=_req("FLUXER_GUILD_ID"),
-            channel_id=_req("FLUXER_CHANNEL_ID"),
+            channel_id=channel,
             sip_server=_req("SIP_SERVER"),
             sip_server_port=_int("SIP_SERVER_PORT", 5061 if transport == "tls" else 5060),
             sip_user=_req("SIP_USER"),
@@ -97,6 +113,13 @@ class Config:
             command_prefix=prefix,
             dial_roles=_list("DIAL_ROLES"),
             dial_timeout=_int("DIAL_TIMEOUT", 60),
+            fax_sip_user=fax_user,
+            fax_sip_password=_req("FAX_SIP_PASSWORD") if fax_user else "",
+            fax_sip_port=_int("FAX_SIP_PORT", 5064),
+            fax_channel_id=_opt("FAX_CHANNEL_ID", channel),
+            fax_id=fax_id,
+            fax_t38=fax_t38 == "yes",
+            fax_modem=_opt("FAX_MODEM", "dmodemd"),
             log_level=_opt("LOG_LEVEL", "INFO").upper(),
             sip_log_level=_int("SIP_LOG_LEVEL", 1),
         )

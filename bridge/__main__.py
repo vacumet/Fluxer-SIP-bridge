@@ -8,6 +8,7 @@ from .app import Bridge
 from .audio import Mixer, Uplink
 from .chat import Chat
 from .config import Config, ConfigError
+from .fax import FaxService
 from .gateway import FatalGatewayError, Gateway
 from .room import LiveKitRoom
 from .sip import SipClient
@@ -33,12 +34,14 @@ async def run(cfg: Config, room_class: type = LiveKitRoom) -> None:
         on_lost=lambda reason: bridge.voice_lost(reason),
     )
     chat = Chat(cfg.bot_token, cfg.channel_id, instance_url=cfg.fluxer_url, api_url=cfg.api_url)
-    bridge = Bridge(cfg, sip, voice, chat)
+    fax = FaxService(cfg, chat) if cfg.fax_sip_user else None
+    bridge = Bridge(cfg, sip, voice, chat, fax)
     gateway.on_message = bridge.on_message
 
     gateway_task = asyncio.create_task(gateway.run())
     stop_task = asyncio.create_task(stop.wait())
     await sip.start()
+    fax_task = asyncio.create_task(fax.run()) if fax else None
     try:
         await asyncio.wait({gateway_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
         if gateway_task.done():
@@ -47,6 +50,9 @@ async def run(cfg: Config, room_class: type = LiveKitRoom) -> None:
         log.info("Shutting down")
         await voice.leave()
         await sip.stop()
+        if fax_task:
+            fax_task.cancel()
+            await asyncio.gather(fax_task, return_exceptions=True)
         await chat.close()
         await gateway.close()
         gateway_task.cancel()
